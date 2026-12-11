@@ -28,9 +28,13 @@ private:
         juce::uint64 doneGen = 0;
         double doneRatio = 0, doneSemis = 1e9;
         std::vector<Cached> cache;
+        // Everything ever published stays here until nothing else holds it, so a whole song's buffer is
+        // freed on this thread, never on the audio thread when a voice or the player lets go of it.
+        std::vector<std::shared_ptr<const void>> pool;
         while (! threadShouldExit())
         {
             wait (30);
+            pool.erase (std::remove_if (pool.begin(), pool.end(), [] (auto& x) { return x.use_count() == 1; }), pool.end());
             Job j;
             juce::uint64 g;
             { const ScopedLock l (lock); j = job; g = gen; }
@@ -42,6 +46,8 @@ private:
 
             auto b = std::make_shared<Bank>();
             b->slices = j.slices;
+            b->ratio = ratio;
+            b->semis = semis;
             std::vector<Cached> next;
             for (size_t i = 0; i < j.slices.size() && ! threadShouldExit(); ++i)
             {
@@ -57,6 +63,8 @@ private:
             }
             if (threadShouldExit()) return;
             cache = std::move (next);
+            pool.push_back (b);
+            for (auto& a : b->audio) pool.push_back (a);
             proc.setBank (b);
             doneGen = g; doneRatio = ratio; doneSemis = semis;
         }
@@ -149,7 +157,8 @@ void SpudProcessor::loadFile (const File& f, bool analyse)
                 const auto on = spud::onsetEnvelope (m, a->sr);
                 t = spud::detectTempo (on);
                 k = spud::detectKey (m, a->sr);
-                starts = spud::transientSlices (on, a->frames(), 0.5f);
+                // a loop starts chopped; a whole song (over 30 s) starts as one slice, ready to play at the project's tempo and key
+                starts = a->frames() > 30.0 * a->sr ? std::vector<int> { 0 } : spud::transientSlices (on, a->frames(), 0.5f);
                 for (auto& s : starts) s = spud::nearestZeroCrossing (m, s, (int) (0.003 * a->sr));
             }
         }
@@ -374,7 +383,7 @@ void SpudProcessor::render (AudioBuffer<float>& out, int start, int num)
         for (int i = start; i < start + num; ++i)
         {
             const int p = (int) v.pos;
-            if (p + 1 >= len) { v.audio = nullptr; break; }   // shortcut: may free the buffer on the audio thread, if the bank changed meanwhile
+            if (p + 1 >= len) { v.audio = nullptr; break; }
             if (v.releasing) { v.env -= v.releaseDec; if (v.env <= 0) { v.audio = nullptr; break; } }
             else v.env = jmin (1.0f, v.env + v.attackInc);
             const float t = (float) (v.pos - p), g = v.gain * v.env;
@@ -396,7 +405,7 @@ void SpudProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
             if (auto bpm = pos->getBpm()) hostBpm = *bpm;
     {
         const SpinLock::ScopedTryLockType l (bankLock);
-        if (l.isLocked() && playBank != bank) playBank = bank;   // shortcut: the old bank may be freed here; fine unless it was huge
+        if (l.isLocked() && playBank != bank) playBank = bank;   // the renderer's pool frees the old one
     }
     buffer.clear();
     const int n = buffer.getNumSamples();
@@ -457,10 +466,14 @@ juce::File SpudProcessor::exportSliceWav (int index)
 juce::File SpudProcessor::exportWholeWav()
 {   // "Print": the whole file at the target tempo and key, kept in Spud Samples (never overwrites an earlier print)
     if (source == nullptr) return {};
-    // shortcut: renders on the message thread (a few seconds for a long song); move to the renderer if that gets in the way
     const int shift = (int) apvts.getRawParameterValue (params::keyShift)->load();
-    const double semis = shift + apvts.getRawParameterValue (params::fine)->load() / 100.0;
-    const auto a = spud::renderSlice (*source, 0, frames(), sourceBpm() / targetBpm(), semis, false);
+    const double semis = shift + apvts.getRawParameterValue (params::fine)->load() / 100.0, ratio = sourceBpm() / targetBpm();
+    // one untouched slice over the whole file is already rendered at this tempo and key: write it straight out
+    const auto b = currentBank();
+    const bool ready = b != nullptr && b->slices.size() == 1 && b->slices[0].start == 0 && b->slices[0].semis == 0 && b->slices[0].cents == 0
+                    && ! b->slices[0].reverse && std::abs (b->ratio - ratio) < 1e-4 && std::abs (b->semis - semis) < 1e-4;
+    // shortcut: otherwise renders on the message thread (seconds for a full song); move to the renderer if that gets in the way
+    const auto a = ready ? *b->audio[0] : spud::renderSlice (*source, 0, frames(), ratio, semis, false);
     const int k = sourceKey();
     const auto name = file.getFileNameWithoutExtension() + " " + String (targetBpm(), 1) + " BPM "
                     + String (spud::keyName (((k % 12) + shift % 12 + 24) % 12, k >= 12)) + ".wav";

@@ -78,6 +78,7 @@ public:
     {
         std::vector<Slice> slices;
         std::vector<std::shared_ptr<const spud::Audio>> audio;   // one per slice, at the target tempo and pitch
+        double ratio = 1, semis = 0;                              // what it was rendered at
     };
     std::shared_ptr<const Bank> currentBank() const;
     juce::File exportSliceWav (int index);           // rendered slice to the exports folder

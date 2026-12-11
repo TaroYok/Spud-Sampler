@@ -8,10 +8,10 @@ static int failures = 0;
 static void check (bool ok, const String& what) { if (! ok) { ++failures; std::printf ("FAIL %s\n", what.toRawUTF8()); } else std::printf ("ok   %s\n", what.toRawUTF8()); }
 
 // 4 bars at 96 BPM in A minor: kick, hats, and an Am - Dm - Em - Am pad
-static File makeLoop()
+static File makeLoop (int beats = 16, const String& name = "spud test loop 96bpm.wav")
 {
     const double sr = 44100, bpm = 96, beat = 60 / bpm;
-    const int n = (int) (16 * beat * sr);
+    const int n = (int) (beats * beat * sr);
     AudioBuffer<float> b (2, n);
     b.clear();
     const int chords[4][3] = { { 57, 60, 64 }, { 50, 53, 57 }, { 52, 55, 59 }, { 57, 60, 64 } };
@@ -21,12 +21,12 @@ static File makeLoop()
         const double t = i / sr, inBeat = std::fmod (t, beat), inHalf = std::fmod (t + beat / 2, beat);
         double v = 0.8 * std::exp (-inBeat * 30) * std::sin (2 * MathConstants<double>::pi * (50 + 100 * std::exp (-inBeat * 40)) * inBeat);
         if (inHalf < 0.03) v += 0.15 * std::exp (-inHalf * 150) * (rnd.nextFloat() * 2 - 1);
-        for (int note : chords[jmin (3, (int) (t / (4 * beat)))])
+        for (int note : chords[(int) (t / (4 * beat)) % 4])
             v += 0.05 * std::sin (2 * MathConstants<double>::pi * 440 * std::pow (2.0, (note - 69) / 12.0) * t);
         b.setSample (0, i, (float) v);
         b.setSample (1, i, (float) v);
     }
-    auto f = File::getSpecialLocation (File::tempDirectory).getChildFile ("spud test loop 96bpm.wav");
+    auto f = File::getSpecialLocation (File::tempDirectory).getChildFile (name);
     f.deleteFile();
     WavAudioFormat wav;
     std::unique_ptr<OutputStream> os (f.createOutputStream());
@@ -97,6 +97,22 @@ int main (int argc, char** argv)
         q.setStateInformation (state.getData(), (int) state.getSize());
         check (waitFor ([&] { return ! q.isLoading() && q.source != nullptr; }, 20000) && q.slices.size() == p.slices.size()
                    && q.slices[3].start == p.slices[3].start && q.keyMap == KeyMap::whiteKeys, "state round-trip");
+
+        {   // a whole song: 4 minutes loads as one slice, plays at the project tempo, and prints straight from the render
+            const auto song = makeLoop (384, "spud test song 96bpm.wav");
+            SpudProcessor sp;
+            sp.prepareToPlay (48000, 512);
+            sp.loadFile (song);
+            check (waitFor ([&] { return ! sp.isLoading() && sp.source != nullptr; }, 60000), "4-minute song loads");
+            check (sp.slices.size() == 1 && std::abs (sp.tempo.bpm - 96) < 0.6, "song is one slice at " + String (sp.tempo.bpm, 2) + " BPM");
+            check (waitFor ([&] { auto b = sp.currentBank(); return b && std::abs (b->audio[0]->frames() - sp.frames() * 96.0 / 120.0) < 4; }, 120000),
+                   "song rendered at 120 BPM");
+            const auto t0 = Time::getMillisecondCounter();
+            const auto pf = sp.exportWholeWav();
+            check (pf.existsAsFile() && Time::getMillisecondCounter() - t0 < 3000, "song prints in " + String (Time::getMillisecondCounter() - t0) + " ms");
+            pf.deleteFile();
+            song.deleteFile();
+        }
 
         // screenshot: lights on, a slice selected
         std::unique_ptr<AudioProcessorEditor> ed (p.createEditor());
