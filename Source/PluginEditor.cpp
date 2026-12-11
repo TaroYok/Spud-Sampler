@@ -582,12 +582,41 @@ void SpudEditor::Glass::paintOverChildren (Graphics& g)
 
 void SpudEditor::Header::paint (Graphics& g)
 {
-    g.setFont (neon::font (22.0f, true));
-    g.setColour (neon::text);
-    g.drawText ("Spud Sampler", 104, 0, 200, getHeight(), Justification::centredLeft);
+    // logo: brushed metal letters pressed into the glass (shadow on the upper lip, light catching the lower one),
+    // with the neon tube's violet reflected along the bottom of the metal
+    GlyphArrangement ga;
+    ga.addLineOfText (neon::font (27.0f, true), "Spud Sampler", 104.0f, getHeight() * 0.5f + 10.0f);
+    Path logo;
+    ga.createPath (logo);
+    const auto b = logo.getBounds();
+    g.setColour (Colours::black.withAlpha (0.28f));                       // the recess cut into the glass
+    g.strokePath (logo, PathStrokeType (4.0f, PathStrokeType::curved, PathStrokeType::rounded));
+    g.setColour (Colours::white.withAlpha (0.30f));                       // lower lip catches the light
+    g.fillPath (logo, AffineTransform::translation (0.6f, 1.8f));
+    g.setColour (Colours::black.withAlpha (0.85f));                       // upper lip in shadow
+    g.fillPath (logo, AffineTransform::translation (-0.4f, -1.5f));
+    const float glow = ed.light * (0.55f + 0.45f * ed.pump);
+    ColourGradient metal (Colour (0xfff7f5ff), 0, b.getY(), Colour (0xff5d5870).interpolatedWith (neon::violet, 0.55f * glow), 0, b.getBottom(), false);
+    metal.addColour (0.42, Colour (0xffc9c4d8));
+    metal.addColour (0.50, Colour (0xff77728a));                         // the horizon line of polished metal
+    metal.addColour (0.58, Colour (0xffdcd6ea).interpolatedWith (neon::core, 0.25f * glow));
+    g.setGradientFill (metal);
+    g.fillPath (logo);
+    // fine brushed grain across the letters
+    {
+        Graphics::ScopedSaveState ss (g);
+        g.reduceClipRegion (logo);
+        g.setColour (Colours::white.withAlpha (0.07f));
+        for (float y = b.getY(); y < b.getBottom(); y += 1.5f) g.drawHorizontalLine ((int) y, b.getX(), b.getRight());
+        g.setColour (Colours::black.withAlpha (0.10f));
+        for (float y = b.getY() + 0.75f; y < b.getBottom(); y += 3.0f) g.drawHorizontalLine ((int) y, b.getX(), b.getRight());
+    }
+    g.setColour (Colours::black.withAlpha (0.45f));
+    g.strokePath (logo, PathStrokeType (0.6f));
+
     g.setFont (neon::font (12.0f));
     g.setColour (neon::textFaint);
-    g.drawText (ed.proc.file.getFileName(), 260, 0, 240, getHeight(), Justification::centredLeft, true);
+    g.drawText (ed.proc.file.getFileName(), (int) b.getRight() + 20, 0, 240, getHeight(), Justification::centredLeft, true);
 }
 
 // ---------------------------------------------------------------- tempo, key and output column
