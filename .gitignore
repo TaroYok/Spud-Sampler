@@ -1,0 +1,5 @@
+build/
+build-*/
+_TO DELETE/
+*.user
+.vs/

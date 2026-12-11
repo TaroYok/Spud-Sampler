@@ -1,0 +1,142 @@
+// End-to-end check: load a generated loop, wait for analysis and rendering, play slices over MIDI,
+// round-trip the state, and save a screenshot of the editor. Run: spud_harness out.png
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+using namespace juce;
+static int failures = 0;
+static void check (bool ok, const String& what) { if (! ok) { ++failures; std::printf ("FAIL %s\n", what.toRawUTF8()); } else std::printf ("ok   %s\n", what.toRawUTF8()); }
+
+// 4 bars at 96 BPM in A minor: kick, hats, and an Am - Dm - Em - Am pad
+static File makeLoop()
+{
+    const double sr = 44100, bpm = 96, beat = 60 / bpm;
+    const int n = (int) (16 * beat * sr);
+    AudioBuffer<float> b (2, n);
+    b.clear();
+    const int chords[4][3] = { { 57, 60, 64 }, { 50, 53, 57 }, { 52, 55, 59 }, { 57, 60, 64 } };
+    Random rnd (7);
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / sr, inBeat = std::fmod (t, beat), inHalf = std::fmod (t + beat / 2, beat);
+        double v = 0.8 * std::exp (-inBeat * 30) * std::sin (2 * MathConstants<double>::pi * (50 + 100 * std::exp (-inBeat * 40)) * inBeat);
+        if (inHalf < 0.03) v += 0.15 * std::exp (-inHalf * 150) * (rnd.nextFloat() * 2 - 1);
+        for (int note : chords[jmin (3, (int) (t / (4 * beat)))])
+            v += 0.05 * std::sin (2 * MathConstants<double>::pi * 440 * std::pow (2.0, (note - 69) / 12.0) * t);
+        b.setSample (0, i, (float) v);
+        b.setSample (1, i, (float) v);
+    }
+    auto f = File::getSpecialLocation (File::tempDirectory).getChildFile ("spud test loop 96bpm.wav");
+    f.deleteFile();
+    WavAudioFormat wav;
+    std::unique_ptr<OutputStream> os (f.createOutputStream());
+    std::unique_ptr<AudioFormatWriter> w (wav.createWriterFor (os.get(), sr, 2, 24, {}, 0));
+    os.release();
+    w->writeFromAudioSampleBuffer (b, 0, n);
+    return f;
+}
+
+static bool waitFor (std::function<bool()> cond, int ms)
+{
+    for (int t = 0; t < ms && ! cond(); t += 20) MessageManager::getInstance()->runDispatchLoopUntil (20);
+    return cond();
+}
+
+int main (int argc, char** argv)
+{
+    ScopedJuceInitialiser_GUI gui;
+    const File out (argc > 1 ? File::getCurrentWorkingDirectory().getChildFile (argv[1]) : File::getCurrentWorkingDirectory().getChildFile ("spud.png"));
+    const auto loop = makeLoop();
+    {
+        SpudProcessor p;
+        p.setPlayConfigDetails (0, 2, 48000, 512);
+        p.prepareToPlay (48000, 512);
+        p.loadFile (loop);
+        check (waitFor ([&] { return ! p.isLoading() && p.source != nullptr; }, 20000), "file loads");
+        check (std::abs (p.tempo.bpm - 96) < 0.6, "tempo 96 detected as " + String (p.tempo.bpm, 2));
+        check (p.key.tonic == 9 && p.key.minor, "key A minor detected as " + String (spud::keyName (p.key.tonic, p.key.minor)));
+        check (p.slices.size() >= 8, String ((int) p.slices.size()) + " slices from the medium auto-slice");
+        check (p.slices[0].note == 60 && p.slices[1].note == 61, "slices map up from middle C");
+        check (waitFor ([&] { auto b = p.currentBank(); return b != nullptr && b->audio.size() == p.slices.size(); }, 20000), "slices rendered");
+
+        // no host playhead here, so the Tempo knob (default 120) sets the target: 96 -> 120 BPM is 0.8 x as long
+        const int len0 = sliceEnd (p.slices, 0, p.frames()) - p.slices[0].start;
+        check (waitFor ([&] { auto b = p.currentBank(); return b && std::abs (b->audio[0]->frames() - len0 * p.sourceBpm() / 120.0) < 2; }, 20000), "slice 1 rendered at 120 BPM");
+        p.apvts.getParameter (params::targetBpm)->setValueNotifyingHost (p.apvts.getParameterRange (params::targetBpm).convertTo0to1 (192.0f));
+        check (waitFor ([&] { auto b = p.currentBank(); return b && std::abs (b->audio[0]->frames() - len0 * p.sourceBpm() / 192.0) < 2; }, 20000), "re-renders at 192 BPM");
+
+        AudioBuffer<float> buf (2, 512);
+        MidiBuffer midi;
+        midi.addEvent (MidiMessage::noteOn (1, 60, (uint8) 110), 0);
+        float peak = 0;
+        for (int i = 0; i < 20; ++i) { p.processBlock (buf, midi); midi.clear(); peak = jmax (peak, buf.getMagnitude (0, 512)); }
+        check (peak > 0.05f, "note 60 plays slice 1 (peak " + String (peak, 3) + ")");
+
+        p.gridSlice (1.0);
+        check (p.slices.size() == 16, "grid of 1 beat gives " + String ((int) p.slices.size()) + " slices");
+        p.keyMap = KeyMap::whiteKeys; p.remap();
+        check (p.slices[1].note == 62 && p.slices[2].note == 64, "white-key mapping");
+        p.undo();
+        check (p.slices.size() > 17, "undo brings back the transient chop");
+        p.redo();
+
+        const auto mid = p.exportMidi();
+        MidiFile mf;
+        FileInputStream in (mid);
+        check (mid.existsAsFile() && mf.readFrom (in) && mf.getTrack (0)->getNumEvents() >= (int) p.slices.size() * 2, "MIDI drag-out file");
+        check (p.exportSliceWav (1).existsAsFile(), "slice WAV export");
+        const auto printed = p.exportWholeWav(), printed2 = p.exportWholeWav();
+        check (printed.existsAsFile() && printed2.existsAsFile() && printed != printed2 && printed.getParentDirectory().getFileName() == "Spud Samples",
+               "print to Spud Samples, no overwrite: " + printed.getFileName());
+        printed.deleteFile(); printed2.deleteFile();
+
+        MemoryBlock state;
+        p.getStateInformation (state);
+        SpudProcessor q;
+        q.prepareToPlay (48000, 512);
+        q.setStateInformation (state.getData(), (int) state.getSize());
+        check (waitFor ([&] { return ! q.isLoading() && q.source != nullptr; }, 20000) && q.slices.size() == p.slices.size()
+                   && q.slices[3].start == p.slices[3].start && q.keyMap == KeyMap::whiteKeys, "state round-trip");
+
+        // screenshot: lights on, a slice selected
+        std::unique_ptr<AudioProcessorEditor> ed (p.createEditor());
+        auto* e = dynamic_cast<SpudEditor*> (ed.get());
+        e->select (5);
+        waitFor ([] { return false; }, 700);
+        MidiBuffer hit;
+        hit.addEvent (MidiMessage::noteOn (1, p.slices[5].note, (uint8) 110), 0);
+        p.processBlock (buf, hit);
+        e->repaint();
+        waitFor ([] { return false; }, 100);
+        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
+        out.deleteFile();
+        FileOutputStream os (out);
+        PNGImageFormat().writeImageToStream (img, os);
+        check (out.getSize() > 10000, "screenshot " + out.getFullPathName());
+
+        // more screenshots: the other theme, zoomed in on a few slices, and an empty plugin with the lights off
+        auto shoot = [] (Component& c, const String& suffix, const File& base)
+        {
+            const auto f = base.getSiblingFile (base.getFileNameWithoutExtension() + "-" + suffix + ".png");
+            f.deleteFile();
+            FileOutputStream s (f);
+            PNGImageFormat().writeImageToStream (c.createComponentSnapshot (c.getLocalBounds(), true, 2.0f), s);
+        };
+        const int theme = neon::globalSettings().getIntValue ("theme", 0);
+        neon::globalSettings().setValue ("theme", 1);
+        ed->repaint();
+        waitFor ([] { return false; }, 100);
+        shoot (*ed, "pearl", out);
+        neon::globalSettings().setValue ("theme", theme);
+        e->waveView().zoom (0, p.frames() / 4.0);   // the first bar
+        e->select (3);
+        waitFor ([] { return false; }, 100);
+        shoot (*ed, "zoomed", out);
+        SpudProcessor empty;
+        std::unique_ptr<AudioProcessorEditor> ed2 (empty.createEditor());
+        waitFor ([] { return false; }, 100);
+        shoot (*ed2, "empty", out);
+    }
+    std::printf (failures ? "%d check(s) failed\n" : "all checks passed\n", failures);
+    return failures ? 1 : 0;
+}

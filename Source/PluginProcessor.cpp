@@ -1,0 +1,553 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+#include "dsp/Render.h"
+
+using namespace juce;
+
+// ---------------------------------------------------------------- background renderer
+class SpudProcessor::Renderer : public Thread
+{
+public:
+    explicit Renderer (SpudProcessor& p) : Thread ("Spud Sampler renderer"), proc (p) { startThread (Priority::low); }
+    ~Renderer() override { stopThread (10000); }
+
+    void setJob (std::shared_ptr<const spud::Audio> src, std::vector<Slice> s, double srcBpm)
+    {
+        const ScopedLock l (lock);
+        job = { std::move (src), std::move (s), srcBpm };
+        ++gen;
+        notify();
+    }
+
+private:
+    struct Job { std::shared_ptr<const spud::Audio> src; std::vector<Slice> slices; double srcBpm = 120; };
+    struct Cached { const spud::Audio* src; int start, end; double ratio, semis; bool reverse; std::shared_ptr<const spud::Audio> audio; };
+
+    void run() override
+    {
+        juce::uint64 doneGen = 0;
+        double doneRatio = 0, doneSemis = 1e9;
+        std::vector<Cached> cache;
+        while (! threadShouldExit())
+        {
+            wait (30);
+            Job j;
+            juce::uint64 g;
+            { const ScopedLock l (lock); j = job; g = gen; }
+            if (j.src == nullptr) continue;
+            const double ratio = j.srcBpm / proc.targetBpm();
+            const double semis = proc.apvts.getRawParameterValue (params::keyShift)->load()
+                               + proc.apvts.getRawParameterValue (params::fine)->load() / 100.0;
+            if (g == doneGen && std::abs (ratio - doneRatio) < 1e-4 && std::abs (semis - doneSemis) < 1e-4) continue;
+
+            auto b = std::make_shared<Bank>();
+            b->slices = j.slices;
+            std::vector<Cached> next;
+            for (size_t i = 0; i < j.slices.size() && ! threadShouldExit(); ++i)
+            {
+                const auto& s = j.slices[i];
+                Cached c { j.src.get(), s.start, sliceEnd (j.slices, i, j.src->frames()), ratio, semis + s.semis + s.cents / 100.0, s.reverse, {} };
+                for (auto& o : cache)   // reuse what didn't change
+                    if (o.src == c.src && o.start == c.start && o.end == c.end && o.ratio == c.ratio && o.semis == c.semis && o.reverse == c.reverse)
+                        c.audio = o.audio;
+                if (c.audio == nullptr)
+                    c.audio = std::make_shared<const spud::Audio> (spud::renderSlice (*j.src, c.start, c.end, c.ratio, c.semis, c.reverse));
+                b->audio.push_back (c.audio);
+                next.push_back (std::move (c));
+            }
+            if (threadShouldExit()) return;
+            cache = std::move (next);
+            proc.setBank (b);
+            doneGen = g; doneRatio = ratio; doneSemis = semis;
+        }
+    }
+
+    SpudProcessor& proc;
+    CriticalSection lock;
+    Job job;
+    juce::uint64 gen = 0;
+};
+
+// ---------------------------------------------------------------- setup
+static AudioProcessorValueTreeState::ParameterLayout layout()
+{
+    AudioProcessorValueTreeState::ParameterLayout l;
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { params::targetBpm, 1 }, "Target BPM", NormalisableRange<float> (40.0f, 250.0f, 0.01f), 120.0f));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { params::sync, 1 }, "Sync to host", true));
+    l.add (std::make_unique<AudioParameterInt> (ParameterID { params::keyShift, 1 }, "Key shift", -24, 24, 0));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { params::fine, 1 }, "Fine tune", NormalisableRange<float> (-100.0f, 100.0f, 1.0f), 0.0f));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { params::gain, 1 }, "Output", NormalisableRange<float> (-24.0f, 12.0f, 0.1f), 0.0f));
+    return l;
+}
+
+SpudProcessor::SpudProcessor()
+    : AudioProcessor (BusesProperties().withOutput ("Output", AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "Params", layout())
+{
+    for (auto& p : playing) p = -1.0f;
+    renderer = std::make_unique<Renderer> (*this);
+}
+
+SpudProcessor::~SpudProcessor() { renderer = nullptr; *alive = false; }
+
+bool SpudProcessor::isBusesLayoutSupported (const BusesLayout& l) const
+{
+    const auto out = l.getMainOutputChannelSet();
+    return out == AudioChannelSet::stereo() || out == AudioChannelSet::mono();
+}
+
+void SpudProcessor::prepareToPlay (double sr, int block)
+{
+    sampleRate = sr;
+    for (auto& v : voices)
+    {
+        v.svf.prepare ({ sr, (uint32) jmax (1, block), 2 });
+        v.audio = nullptr;
+    }
+}
+
+double SpudProcessor::targetBpm() const
+{
+    const bool sync = apvts.getRawParameterValue (params::sync)->load() > 0.5f;
+    const double h = hostBpm.load();
+    return sync && h > 1.0 ? h : (double) apvts.getRawParameterValue (params::targetBpm)->load();
+}
+
+// ---------------------------------------------------------------- loading
+void SpudProcessor::loadFile (const File& f, bool analyse)
+{
+    loading = true;
+    status = "Analysing " + f.getFileName() + "...";
+    if (onChanged) onChanged();
+    std::weak_ptr<bool> weak = alive;
+    Thread::launch ([this, f, analyse, weak]
+    {
+        AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (f));
+        auto a = std::make_shared<spud::Audio>();
+        String error;
+        if (r == nullptr) error = "Couldn't open " + f.getFileName() + ". Try WAV, AIFF, FLAC, OGG or MP3.";
+        else if (r->lengthInSamples > (int64) (r->sampleRate * 60 * 20)) error = f.getFileName() + " is longer than 20 minutes.";
+        else
+        {
+            const int n = (int) r->lengthInSamples, chans = (int) jlimit (1u, 2u, r->numChannels);
+            AudioBuffer<float> buf (chans, n);
+            r->read (&buf, 0, n, 0, true, chans > 1);
+            a->sr = r->sampleRate;
+            for (int c = 0; c < chans; ++c) a->ch.emplace_back (buf.getReadPointer (c), buf.getReadPointer (c) + n);
+        }
+        std::vector<float> m;
+        spud::Tempo t;
+        spud::Key k;
+        std::vector<int> starts;
+        if (error.isEmpty())
+        {
+            m = spud::mixToMono (*a);
+            if (analyse)
+            {
+                const auto on = spud::onsetEnvelope (m, a->sr);
+                t = spud::detectTempo (on);
+                k = spud::detectKey (m, a->sr);
+                starts = spud::transientSlices (on, a->frames(), 0.5f);
+                for (auto& s : starts) s = spud::nearestZeroCrossing (m, s, (int) (0.003 * a->sr));
+            }
+        }
+        MessageManager::callAsync ([this, weak, f, a, m = std::move (m), t, k, starts = std::move (starts), error]() mutable
+        {
+            if (weak.expired()) return;
+            loading = false;
+            if (error.isNotEmpty()) { status = error; if (onChanged) onChanged(); return; }
+            installLoaded (f, a, std::move (m), t, k, std::move (starts));
+        });
+    });
+}
+
+void SpudProcessor::installLoaded (const File& f, std::shared_ptr<const spud::Audio> a, std::vector<float> m, spud::Tempo t, spud::Key k,
+                                   std::vector<int> starts)
+{
+    file = f;
+    source = std::move (a);
+    mono = std::move (m);
+    peaks.assign ((size_t) (frames() / peakStep + 1), 0.0f);
+    for (size_t i = 0; i < mono.size(); ++i) peaks[i / peakStep] = jmax (peaks[i / peakStep], std::abs (mono[i]));
+    status = {};
+    undoStack.clear(); redoStack.clear();
+    if (pendingState.isValid())
+    {   // reopening a project: its analysis and chop were saved with it
+        auto& s = pendingState;
+        tempo = { (double) s.getProperty ("bpm", 120.0), (double) s.getProperty ("firstBeat", 0.0) };
+        key = { (int) s.getProperty ("tonic", 0), (bool) s.getProperty ("minor", false), (float) s.getProperty ("keyConf", 0.0f) };
+        bpmOverride = s.getProperty ("bpmOverride", 0.0);
+        keyOverride = s.getProperty ("keyOverride", -1);
+        slices.clear();
+        for (auto c : s)
+            if (c.hasType ("Slice"))
+            {
+                Slice x;
+                x.start = c.getProperty ("start", 0); x.note = c.getProperty ("note", 60);
+                x.gain = c.getProperty ("gain", 0.0f); x.filter = c.getProperty ("filter", 0.0f);
+                x.attack = c.getProperty ("attack", 1.0f); x.release = c.getProperty ("release", 30.0f);
+                x.semis = c.getProperty ("semis", 0.0f); x.cents = c.getProperty ("cents", 0.0f);
+                x.reverse = c.getProperty ("reverse", false); x.oneShot = c.getProperty ("oneShot", true);
+                x.poly = c.getProperty ("poly", false); x.cutGroup = c.getProperty ("cutGroup", 0);
+                slices.push_back (x);
+            }
+        pendingState = {};
+    }
+    else
+    {
+        tempo = t; key = k;
+        bpmOverride = 0; keyOverride = -1;
+        slices.clear();
+        for (int s : starts) { Slice x; x.start = s; slices.push_back (x); }
+        if (slices.empty()) slices.push_back ({});
+        remap();
+    }
+    edited();
+}
+
+// ---------------------------------------------------------------- the chop
+void SpudProcessor::publish() { renderer->setJob (source, slices, sourceBpm()); }
+
+void SpudProcessor::edited()
+{
+    if (source != nullptr) publish();
+    if (onChanged) onChanged();
+}
+
+void SpudProcessor::pushUndo()
+{
+    undoStack.push_back (slices);
+    if (undoStack.size() > 100) undoStack.erase (undoStack.begin());
+    redoStack.clear();
+}
+
+void SpudProcessor::undo()
+{
+    if (undoStack.empty()) return;
+    redoStack.push_back (slices);
+    slices = undoStack.back(); undoStack.pop_back();
+    edited();
+}
+
+void SpudProcessor::redo()
+{
+    if (redoStack.empty()) return;
+    undoStack.push_back (slices);
+    slices = redoStack.back(); redoStack.pop_back();
+    edited();
+}
+
+int SpudProcessor::snap (int pos) const
+{
+    if (source == nullptr) return pos;
+    if (snapGrid)
+    {   // nearest 1/16 note
+        const double step = 60.0 / sourceBpm() / 4.0 * source->sr, off = tempo.firstBeat * source->sr;
+        pos = (int) std::lround (off + std::round ((pos - off) / step) * step);
+    }
+    pos = jlimit (0, frames() - 1, pos);
+    return snapZero ? spud::nearestZeroCrossing (mono, pos, (int) (0.003 * source->sr)) : pos;
+}
+
+int SpudProcessor::sliceAt (int pos) const
+{
+    for (int i = (int) slices.size() - 1; i >= 0; --i)
+        if (slices[(size_t) i].start <= pos) return i;
+    return slices.empty() ? -1 : 0;
+}
+
+void SpudProcessor::addMarker (int pos)
+{
+    pos = snap (pos);
+    for (auto& s : slices) if (std::abs (s.start - pos) < 64) return;
+    pushUndo();
+    Slice x;
+    const int at = sliceAt (pos);
+    if (at >= 0) { x = slices[(size_t) at]; x.reverse = false; }   // a new slice inherits its parent's settings
+    x.start = pos;
+    slices.push_back (x);
+    sortSlices (slices);
+    remap();
+    edited();
+}
+
+void SpudProcessor::autoSlice (float sensitivity)
+{
+    if (source == nullptr) return;
+    pushUndo();
+    slices.clear();
+    for (int s : spud::transientSlices (spud::onsetEnvelope (mono, source->sr), frames(), sensitivity))
+    {
+        Slice x; x.start = spud::nearestZeroCrossing (mono, s, (int) (0.003 * source->sr));
+        slices.push_back (x);
+    }
+    remap();
+    edited();
+}
+
+void SpudProcessor::gridSlice (double beats)
+{
+    if (source == nullptr) return;
+    pushUndo();
+    slices.clear();
+    spud::Tempo t = tempo;
+    t.bpm = sourceBpm();
+    for (int s : spud::gridSlices (frames(), source->sr, t, beats))
+    {
+        Slice x; x.start = snapZero ? spud::nearestZeroCrossing (mono, s, (int) (0.003 * source->sr)) : s;
+        slices.push_back (x);
+    }
+    remap();
+    edited();
+}
+
+void SpudProcessor::remap() { assignNotes (slices, keyMap, startNote); }
+
+// ---------------------------------------------------------------- audio
+void SpudProcessor::setBank (std::shared_ptr<const Bank> b)
+{
+    const SpinLock::ScopedLockType l (bankLock);
+    bank = std::move (b);
+}
+
+std::shared_ptr<const SpudProcessor::Bank> SpudProcessor::currentBank() const
+{
+    const SpinLock::ScopedLockType l (bankLock);
+    return bank;
+}
+
+void SpudProcessor::noteOn (int note, float velocity)
+{
+    lastNote = note;
+    ++lastNoteCount;
+    if (playBank == nullptr) return;
+    const auto& b = *playBank;
+    for (size_t i = 0; i < b.slices.size(); ++i)
+    {
+        const auto& s = b.slices[i];
+        if (s.note != note || b.audio[i] == nullptr) continue;
+        const float fast = 1.0f / (float) (0.005 * sampleRate);
+        for (auto& v : voices)
+            if (v.active() && ((s.cutGroup > 0 && v.cutGroup == s.cutGroup) || (! s.poly && v.slice == (int) i)))
+            {
+                v.releasing = true;
+                v.releaseDec = jmax (v.releaseDec, fast);
+            }
+        auto* v = &voices[0];
+        for (auto& c : voices)
+        {
+            if (! c.active()) { v = &c; break; }
+            if (c.age < v->age) v = &c;   // steal the oldest
+        }
+        v->audio = b.audio[i];
+        v->slice = (int) i; v->note = note; v->cutGroup = s.cutGroup;
+        v->pos = 0; v->step = v->audio->sr / sampleRate;
+        v->gain = Decibels::decibelsToGain (s.gain) * velocity;
+        v->env = 0; v->releasing = false; v->oneShot = s.oneShot;
+        v->attackInc = 1.0f / jmax (1.0f, (float) (s.attack * 0.001 * sampleRate));
+        v->releaseDec = 1.0f / jmax (1.0f, (float) (s.release * 0.001 * sampleRate));
+        v->filter = s.filter;
+        v->svf.reset();
+        if (s.filter < -0.01f) { v->svf.setType (dsp::StateVariableTPTFilterType::lowpass);  v->svf.setCutoffFrequency (jmin (20000.0f, (float) (sampleRate * 0.45)) * std::pow (0.01f, -s.filter)); }
+        if (s.filter > 0.01f)  { v->svf.setType (dsp::StateVariableTPTFilterType::highpass); v->svf.setCutoffFrequency (20.0f * std::pow (250.0f, s.filter)); }
+        v->age = ++voiceAge;
+    }
+}
+
+void SpudProcessor::noteOff (int note)
+{
+    for (auto& v : voices)
+        if (v.active() && v.note == note && ! v.oneShot) v.releasing = true;
+}
+
+void SpudProcessor::render (AudioBuffer<float>& out, int start, int num)
+{
+    const int outCh = out.getNumChannels();
+    for (auto& v : voices)
+    {
+        if (! v.active()) continue;
+        const auto& a = *v.audio;
+        const int len = a.frames();
+        const bool stereo = a.ch.size() > 1;
+        for (int i = start; i < start + num; ++i)
+        {
+            const int p = (int) v.pos;
+            if (p + 1 >= len) { v.audio = nullptr; break; }   // shortcut: may free the buffer on the audio thread, if the bank changed meanwhile
+            if (v.releasing) { v.env -= v.releaseDec; if (v.env <= 0) { v.audio = nullptr; break; } }
+            else v.env = jmin (1.0f, v.env + v.attackInc);
+            const float t = (float) (v.pos - p), g = v.gain * v.env;
+            float l = a.ch[0][(size_t) p] + t * (a.ch[0][(size_t) p + 1] - a.ch[0][(size_t) p]);
+            float r = stereo ? a.ch[1][(size_t) p] + t * (a.ch[1][(size_t) p + 1] - a.ch[1][(size_t) p]) : l;
+            if (std::abs (v.filter) > 0.01f) { l = v.svf.processSample (0, l); r = v.svf.processSample (1, r); }
+            if (outCh > 1) { out.addSample (0, i, l * g); out.addSample (1, i, r * g); }
+            else out.addSample (0, i, 0.5f * (l + r) * g);
+            v.pos += v.step;
+        }
+    }
+}
+
+void SpudProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
+{
+    ScopedNoDenormals nd;
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+            if (auto bpm = pos->getBpm()) hostBpm = *bpm;
+    {
+        const SpinLock::ScopedTryLockType l (bankLock);
+        if (l.isLocked() && playBank != bank) playBank = bank;   // shortcut: the old bank may be freed here; fine unless it was huge
+    }
+    buffer.clear();
+    const int n = buffer.getNumSamples();
+    keyboard.processNextMidiBuffer (midi, 0, n, true);
+    int done = 0;
+    for (const auto m : midi)
+    {
+        const auto msg = m.getMessage();
+        const int at = jlimit (done, n, m.samplePosition);
+        render (buffer, done, at - done);
+        done = at;
+        if (msg.isNoteOn()) noteOn (msg.getNoteNumber(), msg.getFloatVelocity());
+        else if (msg.isNoteOff()) noteOff (msg.getNoteNumber());
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff()) for (auto& v : voices) v.audio = nullptr;
+    }
+    render (buffer, done, n - done);
+    buffer.applyGain (Decibels::decibelsToGain (apvts.getRawParameterValue (params::gain)->load()));
+    outputPeak = jmax (outputPeak.load(), buffer.getMagnitude (0, n));
+
+    for (auto& p : playing) p = -1.0f;
+    for (auto& v : voices)
+        if (v.active() && v.slice >= 0 && v.slice < 128)
+            playing[v.slice] = (float) (v.pos / jmax (1, v.audio->frames()));
+}
+
+// ---------------------------------------------------------------- export
+File SpudProcessor::exportsFolder()
+{
+    // shortcut: made on first use, not by an installer (there isn't one yet)
+    auto d = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Spud Samples");
+    d.createDirectory();
+    return d;
+}
+
+static File writeWav (const File& f, const spud::Audio& a)
+{
+    f.deleteFile();
+    std::unique_ptr<OutputStream> os (f.createOutputStream());
+    if (os == nullptr) return {};
+    WavAudioFormat wav;
+    std::unique_ptr<AudioFormatWriter> w (wav.createWriterFor (os.get(), a.sr, (unsigned) a.ch.size(), 24, {}, 0));
+    if (w == nullptr) return {};
+    os.release();
+    std::vector<const float*> ptrs;
+    for (auto& c : a.ch) ptrs.push_back (c.data());
+    w->writeFromFloatArrays (ptrs.data(), (int) ptrs.size(), a.frames());
+    return f;
+}
+
+juce::File SpudProcessor::exportSliceWav (int index)
+{
+    auto b = currentBank();
+    if (b == nullptr || index < 0 || index >= (int) b->audio.size()) return {};
+    const auto name = file.getFileNameWithoutExtension() + " slice " + String (index + 1) + " " + String (targetBpm(), 1) + " BPM.wav";
+    return writeWav (exportsFolder().getChildFile (File::createLegalFileName (name)), *b->audio[(size_t) index]);
+}
+
+juce::File SpudProcessor::exportWholeWav()
+{   // "Print": the whole file at the target tempo and key, kept in Spud Samples (never overwrites an earlier print)
+    if (source == nullptr) return {};
+    // shortcut: renders on the message thread (a few seconds for a long song); move to the renderer if that gets in the way
+    const int shift = (int) apvts.getRawParameterValue (params::keyShift)->load();
+    const double semis = shift + apvts.getRawParameterValue (params::fine)->load() / 100.0;
+    const auto a = spud::renderSlice (*source, 0, frames(), sourceBpm() / targetBpm(), semis, false);
+    const int k = sourceKey();
+    const auto name = file.getFileNameWithoutExtension() + " " + String (targetBpm(), 1) + " BPM "
+                    + String (spud::keyName (((k % 12) + shift % 12 + 24) % 12, k >= 12)) + ".wav";
+    return writeWav (exportsFolder().getChildFile (File::createLegalFileName (name)).getNonexistentSibling (false), a);
+}
+
+juce::File SpudProcessor::exportMidi()
+{
+    if (source == nullptr || slices.empty()) return {};
+    constexpr int ppq = 960;
+    MidiMessageSequence seq;
+    seq.addEvent (MidiMessage::tempoMetaEvent ((int) (60000000.0 / targetBpm())), 0);
+    const double ticksPerSample = sourceBpm() / 60.0 / source->sr * ppq;
+    for (size_t i = 0; i < slices.size(); ++i)
+    {
+        const double on = (slices[i].start - slices[0].start) * ticksPerSample;
+        const double off = (sliceEnd (slices, i, frames()) - slices[0].start) * ticksPerSample;
+        seq.addEvent (MidiMessage::noteOn (1, slices[i].note, (uint8) 100), std::round (on));
+        seq.addEvent (MidiMessage::noteOff (1, slices[i].note), std::max (std::round (on) + 1, std::round (off) - 1));
+    }
+    seq.updateMatchedPairs();
+    MidiFile mf;
+    mf.setTicksPerQuarterNote (ppq);
+    mf.addTrack (seq);
+    auto f = exportsFolder().getChildFile (File::createLegalFileName (file.getFileNameWithoutExtension() + " slices.mid"));
+    f.deleteFile();
+    FileOutputStream os (f);
+    if (! os.openedOk() || ! mf.writeTo (os)) return {};
+    return f;
+}
+
+// ---------------------------------------------------------------- state
+void SpudProcessor::getStateInformation (MemoryBlock& dest)
+{
+    ValueTree s ("Spud");
+    s.setProperty ("version", 1, nullptr);
+    s.setProperty ("file", file.getFullPathName(), nullptr);
+    s.setProperty ("bpm", tempo.bpm, nullptr);
+    s.setProperty ("firstBeat", tempo.firstBeat, nullptr);
+    s.setProperty ("tonic", key.tonic, nullptr);
+    s.setProperty ("minor", key.minor, nullptr);
+    s.setProperty ("keyConf", key.confidence, nullptr);
+    s.setProperty ("bpmOverride", bpmOverride, nullptr);
+    s.setProperty ("keyOverride", keyOverride, nullptr);
+    s.setProperty ("keyMap", (int) keyMap, nullptr);
+    s.setProperty ("startNote", startNote, nullptr);
+    s.setProperty ("snapZero", snapZero, nullptr);
+    s.setProperty ("snapGrid", snapGrid, nullptr);
+    for (auto& x : slices)
+    {
+        ValueTree c ("Slice");
+        c.setProperty ("start", x.start, nullptr); c.setProperty ("note", x.note, nullptr);
+        c.setProperty ("gain", x.gain, nullptr); c.setProperty ("filter", x.filter, nullptr);
+        c.setProperty ("attack", x.attack, nullptr); c.setProperty ("release", x.release, nullptr);
+        c.setProperty ("semis", x.semis, nullptr); c.setProperty ("cents", x.cents, nullptr);
+        c.setProperty ("reverse", x.reverse, nullptr); c.setProperty ("oneShot", x.oneShot, nullptr);
+        c.setProperty ("poly", x.poly, nullptr); c.setProperty ("cutGroup", x.cutGroup, nullptr);
+        s.appendChild (c, nullptr);
+    }
+    s.appendChild (apvts.copyState(), nullptr);
+    if (auto xml = s.createXml()) copyXmlToBinary (*xml, dest);
+}
+
+void SpudProcessor::setStateInformation (const void* data, int size)
+{
+    auto xml = getXmlFromBinary (data, size);
+    if (xml == nullptr) return;
+    auto s = ValueTree::fromXml (*xml);
+    if (! s.hasType ("Spud")) return;
+    if (auto p = s.getChildWithName (apvts.state.getType()); p.isValid()) apvts.replaceState (p);
+    keyMap = (KeyMap) jlimit (0, 2, (int) s.getProperty ("keyMap", 0));
+    startNote = s.getProperty ("startNote", 60);
+    snapZero = s.getProperty ("snapZero", true);
+    snapGrid = s.getProperty ("snapGrid", true);
+    const File f (s.getProperty ("file").toString());
+    if (f.existsAsFile())
+    {
+        pendingState = s;
+        loadFile (f, false);
+    }
+    else if (f.getFullPathName().isNotEmpty())
+    {
+        status = "Can't find " + f.getFullPathName() + ". Load it again from its new place.";
+        if (onChanged) onChanged();
+    }
+}
+
+AudioProcessorEditor* SpudProcessor::createEditor() { return new SpudEditor (*this); }
+
+AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new SpudProcessor(); }

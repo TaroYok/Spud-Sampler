@@ -1,0 +1,138 @@
+#pragma once
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <juce_dsp/juce_dsp.h>
+#include "Slices.h"
+#include "dsp/Analysis.h"
+
+// Spud Sampler: load one file, detect tempo and key, chop it into slices mapped to MIDI keys,
+// and play them stretched and shifted to the project's tempo and key.
+//
+// Threads: the message thread owns the chop (slices, file, analysis). A background thread renders every
+// slice at the current tempo and pitch and publishes a Bank; the audio thread only plays from the Bank.
+class SpudProcessor : public juce::AudioProcessor
+{
+public:
+    SpudProcessor();
+    ~SpudProcessor() override;
+
+    void prepareToPlay (double sampleRate, int blockSize) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout&) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+    const juce::String getName() const override { return "Spud Sampler"; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+    void getStateInformation (juce::MemoryBlock&) override;
+    void setStateInformation (const void*, int) override;
+
+    juce::AudioProcessorValueTreeState apvts;
+    juce::MidiKeyboardState keyboard;   // the editor's pads play through this
+
+    // ---- message thread: loading and analysis
+    void loadFile (const juce::File&, bool analyse = true);   // reads (and analyses) in the background, installs on the message thread
+    bool isLoading() const { return loading; }
+    juce::File file;
+    juce::String status;                 // shown in the waveform window ("Analysing...", errors)
+    std::shared_ptr<const spud::Audio> source;
+    std::vector<float> mono;             // for zero-crossing snap
+    std::vector<float> peaks;            // max |sample| per peakStep samples, for drawing
+    static constexpr int peakStep = 128;
+    spud::Tempo tempo;                   // detected
+    spud::Key key;                       // detected
+    double bpmOverride = 0.0;            // 0: use detected
+    int keyOverride = -1;                // 0..23 (minor = +12), -1: use detected
+    double sourceBpm() const { return bpmOverride > 0 ? bpmOverride : tempo.bpm; }
+    int sourceKey() const { return keyOverride >= 0 ? keyOverride : key.tonic + (key.minor ? 12 : 0); }
+    double targetBpm() const;            // host tempo when synced, else the knob
+    int frames() const { return source ? source->frames() : 0; }
+    std::function<void()> onChanged;     // editor refresh after a load or edit
+
+    // ---- message thread: the chop
+    std::vector<Slice> slices;
+    KeyMap keyMap = KeyMap::allKeys;
+    int startNote = 60;
+    bool snapZero = true, snapGrid = true;
+    void edited();                       // call after changing slices: re-renders and refreshes
+    void pushUndo();                     // call before an edit
+    void undo(), redo();
+    bool canUndo() const { return ! undoStack.empty(); }
+    bool canRedo() const { return ! redoStack.empty(); }
+    int snap (int pos) const;            // grid then zero crossing, as switched on
+    void addMarker (int pos);            // returns via slices; keeps them sorted and remapped
+    void autoSlice (float sensitivity);  // transients: 0 dull .. 1 sharp
+    void gridSlice (double beats);
+    void remap();                        // reassign keys with keyMap from startNote
+    int sliceAt (int pos) const;
+
+    // ---- rendering and export
+    struct Bank
+    {
+        std::vector<Slice> slices;
+        std::vector<std::shared_ptr<const spud::Audio>> audio;   // one per slice, at the target tempo and pitch
+    };
+    std::shared_ptr<const Bank> currentBank() const;
+    juce::File exportSliceWav (int index);           // rendered slice to the exports folder
+    juce::File exportWholeWav();                     // "Print": whole file at the target tempo and key, to Spud Samples
+    juce::File exportMidi();                         // the slices in original order, one note each
+    static juce::File exportsFolder();               // Documents/Spud Samples
+
+    // ---- read by the editor
+    std::atomic<int> lastNote { -1 }, lastNoteCount { 0 };   // for learn mode
+    std::atomic<float> outputPeak { 0.0f };
+    std::atomic<float> playing[128] {};                       // per slice index: playhead 0..1, or -1
+    float takeOutputPeak() { return outputPeak.exchange (0.0f); }
+
+private:
+    class Renderer;
+    std::unique_ptr<Renderer> renderer;
+    void installLoaded (const juce::File&, std::shared_ptr<const spud::Audio>, std::vector<float> mono, spud::Tempo, spud::Key,
+                        std::vector<int> starts);
+    void publish();                      // hands the current chop to the renderer
+
+    mutable juce::SpinLock bankLock;
+    std::shared_ptr<const Bank> bank;
+    void setBank (std::shared_ptr<const Bank>);
+
+    std::vector<std::vector<Slice>> undoStack, redoStack;
+    bool loading = false;
+    std::shared_ptr<bool> alive = std::make_shared<bool> (true);   // background loads check this before installing
+    std::atomic<double> hostBpm { 0.0 };
+    double sampleRate = 44100.0;
+    juce::ValueTree pendingState;        // state that arrived before its file finished loading
+
+    // ---- audio thread
+    struct Voice
+    {
+        std::shared_ptr<const spud::Audio> audio;
+        int slice = -1, note = -1, cutGroup = 0;
+        double pos = 0, step = 1;
+        float gain = 1, env = 0, attackInc = 1, releaseDec = 1;
+        bool releasing = false, oneShot = true;
+        float filter = 0;
+        juce::dsp::StateVariableTPTFilter<float> svf;
+        juce::uint32 age = 0;
+        bool active() const { return audio != nullptr; }
+    };
+    std::array<Voice, 32> voices;
+    juce::uint32 voiceAge = 0;
+    std::shared_ptr<const Bank> playBank;
+    void noteOn (int note, float velocity);
+    void noteOff (int note);
+    void render (juce::AudioBuffer<float>&, int start, int num);
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SpudProcessor)
+};
+
+namespace params
+{
+inline const juce::String targetBpm ("targetBpm"), sync ("sync"), keyShift ("keyShift"), fine ("fine"), gain ("gain");
+}
