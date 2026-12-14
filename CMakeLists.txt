@@ -91,6 +91,9 @@ add_executable(spud_tests tests/DspTests.cpp)
 target_link_libraries(spud_tests PRIVATE spud_dsp)
 enable_testing()
 add_test(NAME dsp COMMAND spud_tests)
+# tempo and key accuracy on synthetic loops (slow, not a ctest): spud_bench [-v]
+add_executable(spud_bench tests/AccuracyBench.cpp)
+target_link_libraries(spud_bench PRIVATE spud_dsp)
 
 if (SPUD_BUILD_HARNESS)
     juce_add_console_app(spud_harness PRODUCT_NAME "SpudHarness")

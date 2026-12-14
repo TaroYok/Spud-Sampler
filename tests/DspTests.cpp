@@ -35,7 +35,7 @@ static std::vector<float> drums (double bpm, int beats, double offset)
 }
 
 // triads with a few harmonics, 1 s each; notes as MIDI numbers
-static std::vector<float> chords (std::initializer_list<std::initializer_list<int>> prog)
+static std::vector<float> chords (std::initializer_list<std::initializer_list<int>> prog, double cents = 0.0)
 {
     std::vector<float> x;
     for (auto& ch : prog)
@@ -44,7 +44,7 @@ static std::vector<float> chords (std::initializer_list<std::initializer_list<in
             double v = 0;
             for (int n : ch)
             {
-                const double f = 440.0 * std::pow (2.0, (n - 69) / 12.0);
+                const double f = 440.0 * std::pow (2.0, (n - 69 + cents / 100.0) / 12.0);
                 for (int h = 1; h <= 4; ++h) v += std::sin (2 * pi * f * h * i / sr) / (h * h);
             }
             x.push_back ((float) (0.12 * v));
@@ -77,6 +77,8 @@ int main()
         CHECK (c.tonic == 0 && ! c.minor, "C major detected as %s", keyName (c.tonic, c.minor).c_str());
         const auto fs = detectKey (chords ({ { 66, 70, 73 }, { 59, 63, 66 }, { 61, 65, 68 }, { 66, 70, 73 } }), sr);  // F# B C# F#
         CHECK (fs.tonic == 6 && ! fs.minor, "F# major detected as %s", keyName (fs.tonic, fs.minor).c_str());
+        const auto em = detectKey (chords ({ { 52, 55, 59 }, { 48, 52, 55 }, { 55, 59, 62 }, { 50, 54, 57 } }, 40.0), sr);  // Em C G D, 40 cents sharp
+        CHECK (em.tonic == 4 && em.minor, "detuned E minor detected as %s", keyName (em.tonic, em.minor).c_str());
     }
     CHECK (camelot (0, false) == "8B" && camelot (9, true) == "8A" && camelot (7, false) == "9B" && camelot (4, true) == "9A" && camelot (5, false) == "7B",
            "Camelot codes");
