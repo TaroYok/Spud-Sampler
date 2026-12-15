@@ -90,6 +90,19 @@ int main (int argc, char** argv)
         bool same = p.slices.size() == sharp.size();
         for (size_t i = 0; same && i < sharp.size(); ++i) same = p.slices[i].start == sharp[i].start && p.slices[i].note == sharp[i].note;
         check (same, "re-slicing replaces hand-placed markers and keys (" + String ((int) p.slices.size()) + " slices)");
+        // slicing only the zoomed-in part keeps every marker outside it
+        {
+            const int a = p.frames() / 4, b = p.frames() / 2;
+            std::vector<int> outside;
+            for (auto& x : sharp) if (x.start < a || x.start >= b) outside.push_back (x.start);
+            p.autoSlice (0.0f, a, b);
+            std::vector<int> nowOutside;
+            int inside = 0;
+            for (auto& x : p.slices) (x.start < a || x.start >= b ? nowOutside.push_back (x.start) : (void) ++inside);
+            check (nowOutside == outside && inside > 0, "slicing the zoomed part keeps " + String ((int) outside.size())
+                                                         + " markers outside it, " + String (inside) + " inside");
+            p.undo();
+        }
         p.autoSlice (0.0f);
         const auto dull = p.slices.size();
         check (dull < sharp.size(), "dull after sharp gives fewer slices: " + String ((int) dull));
@@ -178,9 +191,10 @@ int main (int argc, char** argv)
             auto& lf = ed->getLookAndFeel();
             struct It { const char* text; bool sep, header, ticked, hasSub, hi, on; };
             const It items[] = { { "By transients", false, true, false, false, false, true },
-                                 { "Dull (fewest slices)", false, false, false, false, false, true },
-                                 { "Medium", false, false, true, false, true, true },
-                                 { "Sharp (most slices)", false, false, false, false, false, true },
+                                 { "Dull (phrases)", false, false, false, false, false, true },
+                                 { "Medium (words)", false, false, false, false, true, true },
+                                 { "Sharp (syllables)", false, false, false, false, false, true },
+                                 { "Only the zoomed-in part", false, false, true, false, false, true },
                                  { "", true, false, false, false, false, true },
                                  { "Grid", false, false, false, true, false, true },
                                  { "Delete marker", false, false, false, false, false, false } };

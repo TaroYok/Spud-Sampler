@@ -46,6 +46,8 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     void zoomAll() { viewStart = 0; viewLen = 0; }
     void zoom (double start, double len) { viewStart = start; viewLen = len; repaint(); }
+    bool zoomed() const { return viewLen > 0; }
+    juce::Range<int> visibleRange() const;     // samples on screen
 private:
     double toSample (float x) const;
     float toX (double s) const;

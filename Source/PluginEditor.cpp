@@ -387,9 +387,10 @@ void SpudEditor::showAutoSliceMenu()
 {
     PopupMenu m;
     m.addSectionHeader ("By transients");
-    m.addItem (1, "Dull (fewest slices)");
-    m.addItem (2, "Medium");
-    m.addItem (3, "Sharp (most slices)");
+    m.addItem (1, "Dull (phrases)");
+    m.addItem (2, "Medium (words)");
+    m.addItem (3, "Sharp (syllables)");
+    m.addItem (40, "Only the zoomed-in part", true, proc.sliceInView);
     m.addSectionHeader ("By grid");
     const double beats[] = { 0.25, 0.5, 1, 2, 4, 8, 16 };
     const char* names[] = { "1/16 note", "1/8 note", "1 beat", "2 beats", "1 bar", "2 bars", "4 bars" };
@@ -398,7 +399,12 @@ void SpudEditor::showAutoSliceMenu()
     m.addItem (30, "One slice (clear markers)");
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&sliceBtn).withMinimumWidth (170), [this, beats] (int r)
     {
-        if (r >= 1 && r <= 3) proc.autoSlice ((float) (r - 1) * 0.5f);
+        if (r == 40) { proc.sliceInView = ! proc.sliceInView; return; }
+        if (r >= 1 && r <= 3)
+        {
+            const auto view = proc.sliceInView && wave.zoomed() ? wave.visibleRange() : Range<int> (0, proc.frames());
+            proc.autoSlice ((float) (r - 1) * 0.5f, view.getStart(), view.getEnd());
+        }
         else if (r >= 10 && r < 17) proc.gridSlice (beats[r - 10]);
         else if (r == 30) proc.clearSlices();
         select (0);
@@ -698,6 +704,11 @@ double WaveView::toSample (float x) const
 {
     const double len = viewLen > 0 ? viewLen : (double) jmax (1, ed.proc.frames());
     return jlimit (0.0, (double) ed.proc.frames(), viewStart + x / (double) getWidth() * len);
+}
+
+Range<int> WaveView::visibleRange() const
+{
+    return { (int) toSample (0.0f), (int) std::ceil (toSample ((float) getWidth())) };
 }
 
 int WaveView::markerNear (float x, float y) const

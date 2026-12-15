@@ -14,7 +14,9 @@ project, or print it to a new file.
 - **Slices** are markers on the waveform, with no limit. Double-click to add one, drag its tab to move it, and
   right-click to delete it, reverse it, export it or assign its key. Markers snap to zero crossings and to the
   1/16 grid (Snap menu). Scroll to zoom, and shift-scroll to move sideways.
-- **Auto-slice** by transients (Dull, Medium or Sharp) or by grid (a 1/16 note up to 4 bars).
+- **Auto-slice** by transients or by grid (a 1/16 note up to 4 bars). Dull cuts at phrases, Medium at words and
+  Sharp at syllables, each slice starting just before its attack. Up to 128 slices, spread over the whole file, or
+  switch on "Only the zoomed-in part" to chop just the section on screen.
 - **MIDI mapping**: slices map upward from middle C (C5 in FL Studio's naming) onto all keys, white keys or black
   keys. Click a slice's Key button and play a key to assign it, or let Keys > "Assign by playing" walk you through
   every slice.

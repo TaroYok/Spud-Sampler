@@ -95,6 +95,14 @@ Onsets onsetEnvelope (const std::vector<float>& mono, double sr)
         o.low.push_back (low);
         prev = mag;
     });
+    o.block = o.hop / 4;
+    for (size_t a = 0; a < mono.size(); a += (size_t) o.block)
+    {
+        const size_t b = std::min (mono.size(), a + (size_t) o.block);
+        double sum = 0.0;
+        for (size_t i = a; i < b; ++i) sum += (double) mono[i] * mono[i];
+        o.energy.push_back ((float) (sum / (double) (b - a)));
+    }
     return o;
 }
 
@@ -206,31 +214,110 @@ std::string camelot (int tonic, bool minor)
     return std::to_string (n) + (minor ? "A" : "B");
 }
 
-std::vector<int> transientSlices (const Onsets& o, int frames, float sensitivity)
+std::vector<int> transientSlices (const Onsets& o, int frames, float sensitivity, int maxSlices)
 {
     std::vector<int> out { 0 };
-    if (o.env.size() < 3) return out;
-    // broadband onsets (snares, hats, notes) plus low-end onsets (kicks), each scaled to its own peak
-    const float eMax = std::max (1e-9f, *std::max_element (o.env.begin(), o.env.end()));
-    const float lMax = std::max (1e-9f, *std::max_element (o.low.begin(), o.low.end()));
-    std::vector<float> e (o.env.size());
-    for (size_t i = 0; i < e.size(); ++i) e[i] = o.env[i] / eMax + o.low[i] / lMax;
-    double mean = 0, var = 0;
-    for (float v : e) mean += v;
-    mean /= (double) e.size();
-    for (float v : e) var += (v - mean) * (v - mean);
-    const double sd = std::sqrt (var / (double) e.size());
-    const double k = 2.0 - 1.8 * std::clamp ((double) sensitivity, 0.0, 1.0);   // dull 2 sd .. sharp 0.2 sd
-    const int gap = std::max (1, (int) (0.09 * o.sr / o.hop));                   // at least 90 ms apart
-    int last = -gap;
-    for (int i = 1; i + 1 < (int) e.size(); ++i)
+    const int n = (int) o.env.size(), blocks = (int) o.energy.size();
+    if (n < 3 || blocks < 3) return out;
+    // Dull cuts at phrases (a line or a breath), Medium at words, Sharp at syllables.
+    const double sens = std::clamp ((double) sensitivity, 0.0, 1.0);
+    auto level = [sens] (double dull, double medium, double sharp)
+    { return sens < 0.5 ? dull + (medium - dull) * sens * 2.0 : medium + (sharp - medium) * (sens - 0.5) * 2.0; };
+    const double gapSec = level (0.45, 0.16, 0.07);   // closest two slices may be
+    const double ratio = level (1.6, 0.7, 0.5);       // how far a hit must stand above its surroundings
+    const double riseWeight = level (1.0, 0.5, 0.25); // how much a hit out of quiet counts over one inside a sound
+    const double riseMin = level (12.0, 6.0, 5.0);  // dB jump out of a dip that counts as a hit on its own
+    const double gateDb = level (-30.0, -38.0, -45.0);// ignore hits this far below the loud parts (breaths, bleed, tails)
+
+    // Scale each onset curve by a high percentile rather than its single biggest frame, so one huge hit
+    // can't flatten everything else. Broadband flux (vocals, snares, hats) plus half-weight low-end flux (kicks).
+    auto percentile = [] (std::vector<float> v, int pct)
     {
-        const bool peak = e[(size_t) i] >= e[(size_t) i - 1] && e[(size_t) i] > e[(size_t) i + 1];
-        if (! peak || e[(size_t) i] < mean + k * sd || i - last < gap) continue;
-        const int pos = i * o.hop + o.hop / 2;   // a few ms ahead of the attack
-        if (pos > o.hop && pos < frames) out.push_back (pos);
-        last = i;
+        const auto k = v.begin() + (long) (v.size() * (size_t) pct / 100);
+        std::nth_element (v.begin(), k, v.end());
+        return std::max (1e-12f, *k);
+    };
+    const bool hasLow = o.low.size() == o.env.size();
+    const float eS = percentile (o.env, 98), lS = hasLow ? percentile (o.low, 98) : 1.0f;
+    std::vector<double> d ((size_t) n), sum ((size_t) n + 1, 0.0);
+    for (int i = 0; i < n; ++i)
+    {
+        d[(size_t) i] = o.env[(size_t) i] / eS + (hasLow ? 0.5 * o.low[(size_t) i] / lS : 0.0);
+        sum[(size_t) i + 1] = sum[(size_t) i] + d[(size_t) i];
     }
+    std::vector<double> esum ((size_t) blocks + 1, 0.0);
+    for (int k = 0; k < blocks; ++k) esum[(size_t) k + 1] = esum[(size_t) k] + o.energy[(size_t) k];
+    auto meanEnergy = [&] (int a, int b)
+    {
+        a = std::clamp (a, 0, blocks); b = std::clamp (b, 0, blocks);
+        return b > a ? (esum[(size_t) b] - esum[(size_t) a]) / (double) (b - a) : 0.0;
+    };
+    const double loud = percentile (o.energy, 95), perSec = o.sr / o.block;
+
+    // The threshold follows the local average (about 1.5 s around each frame), so a quiet verse gets its own
+    // chops instead of being drowned out by the loud drop, and a busy section isn't cut at every wiggle.
+    const double fps = o.sr / o.hop;
+    const int w = std::max (2, (int) (0.75 * fps)), near = std::max (1, (int) (0.02 * fps));
+    struct Cand { int frame; double strength; };
+    std::vector<Cand> cands;
+    for (int i = 1; i + 1 < n; ++i)
+    {
+        const int a = std::max (0, i - w), b = std::min (n, i + w + 1);
+        const double local = (sum[(size_t) b] - sum[(size_t) a]) / (double) (b - a);
+        const double v = d[(size_t) i];
+        if (v < 0.08) continue;                                   // ignore hiss and room tone
+        bool peak = true;
+        for (int j = std::max (0, i - near); j <= std::min (n - 1, i + near) && peak; ++j)
+            peak = j == i || d[(size_t) j] < v || (d[(size_t) j] == v && j > i);
+        if (! peak) continue;
+        // how much louder the 100 ms after the attack is than the 200 ms before it
+        const int k0 = (i + 1) * o.hop / o.block;
+        const double post = meanEnergy (k0, k0 + (int) (0.1 * perSec));
+        const double pre = meanEnergy (k0 - (int) (0.2 * perSec), k0 - (int) (0.02 * perSec));
+        if (post < loud * std::pow (10.0, gateDb / 10.0)) continue;
+        const double rise = std::clamp (10.0 * std::log10 ((post + 1e-12) / (pre + 1e-12)), 0.0, 30.0);
+        // a hit counts if it stands out of its surroundings, or if it jumps out of a dip (a word after a gap)
+        if (v < local * (1.0 + ratio) && rise < riseMin) continue;
+        const double strength = (v - local) * (1.0 + riseWeight * rise / 10.0);
+        cands.push_back ({ i, strength });
+    }
+    // Strongest first: a weak wobble just before a big hit must not block the hit itself.
+    std::sort (cands.begin(), cands.end(), [] (const Cand& x, const Cand& y) { return x.strength > y.strength; });
+    const int gap = std::max (1, (int) (gapSec * fps));
+    std::vector<char> used ((size_t) n, 0);
+    std::vector<Cand> kept;
+    for (auto& c : cands)
+    {
+        bool clear = true;
+        for (int j = std::max (0, c.frame - gap + 1); j < std::min (n, c.frame + gap) && clear; ++j) clear = ! used[(size_t) j];
+        if (clear) { kept.push_back (c); used[(size_t) c.frame] = 1; }
+    }
+    // At most maxSlices (128 = one per MIDI note). Over that, drop the weaker of the closest pair until they fit,
+    // so on a long file the chops stay spread over all of it instead of bunching up in the loudest part.
+    std::sort (kept.begin(), kept.end(), [] (const Cand& x, const Cand& y) { return x.frame < y.frame; });
+    while ((int) kept.size() > std::max (0, maxSlices - 1))
+    {
+        size_t c = 0;
+        for (size_t i = 1; i + 1 < kept.size(); ++i)
+            if (kept[i + 1].frame - kept[i].frame < kept[c + 1].frame - kept[c].frame) c = i;
+        kept.erase (kept.begin() + (long) (kept[c].strength < kept[c + 1].strength ? c : c + 1));
+    }
+    std::vector<int> taken;
+    for (auto& c : kept) taken.push_back (c.frame);
+    // Start each slice in the quiet just before its attack: walk back from the attack to the bottom of the
+    // energy dip (at most 80 ms), so the slice opens with the full hit instead of halfway into it.
+    const int back = (int) (0.08 * perSec);
+    std::vector<int> starts;
+    for (int f : taken)
+    {
+        int k = std::min (blocks - 1, (f + 1) * o.hop / o.block);
+        const int stop = std::max (0, k - back);
+        while (k > stop && o.energy[(size_t) k - 1] < 0.9f * o.energy[(size_t) k]) --k;   // down the attack slope, stop where it levels off
+        starts.push_back (std::min (k * o.block + o.block / 2, f * o.hop + o.hop / 2));
+    }
+    std::sort (starts.begin(), starts.end());
+    for (int pos : starts)
+        if (pos > o.hop && pos < frames - (int) (0.05 * o.sr) && pos - out.back() >= (int) (0.03 * o.sr)) out.push_back (pos);
     return out;
 }
 

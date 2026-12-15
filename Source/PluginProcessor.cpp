@@ -282,16 +282,26 @@ void SpudProcessor::addMarker (int pos)
     edited();
 }
 
-void SpudProcessor::autoSlice (float sensitivity)
+void SpudProcessor::autoSlice (float sensitivity, int from, int to)
 {
     if (source == nullptr) return;
+    from = jlimit (0, frames(), from);
+    to = to < 0 ? frames() : jlimit (from, frames(), to);
+    if (to - from < 64) return;
     pushUndo();
-    slices.clear();
-    for (int s : spud::transientSlices (spud::onsetEnvelope (mono, source->sr), frames(), sensitivity))
+    // markers outside the range stay as they are, with their settings
+    slices.erase (std::remove_if (slices.begin(), slices.end(), [&] (const Slice& x) { return x.start >= from && x.start < to; }),
+                  slices.end());
+    const std::vector<float> part (mono.begin() + from, mono.begin() + to);
+    for (int s : spud::transientSlices (spud::onsetEnvelope (part, source->sr), to - from, sensitivity))
     {
-        Slice x; x.start = spud::nearestZeroCrossing (mono, s, (int) (0.003 * source->sr));
+        if (s == 0 && from > 0) continue;   // no marker at the left edge of the view
+        Slice x; x.start = spud::nearestZeroCrossing (mono, from + s, (int) (0.003 * source->sr));
         slices.push_back (x);
     }
+    if (slices.empty() || std::none_of (slices.begin(), slices.end(), [] (const Slice& x) { return x.start == 0; }))
+        slices.push_back (Slice {});
+    sortSlices (slices);
     remap();
     edited();
 }
@@ -539,6 +549,7 @@ void SpudProcessor::getStateInformation (MemoryBlock& dest)
     s.setProperty ("startNote", startNote, nullptr);
     s.setProperty ("snapZero", snapZero, nullptr);
     s.setProperty ("snapGrid", snapGrid, nullptr);
+    s.setProperty ("sliceInView", sliceInView, nullptr);
     for (auto& x : slices)
     {
         ValueTree c ("Slice");
@@ -565,6 +576,7 @@ void SpudProcessor::setStateInformation (const void* data, int size)
     startNote = s.getProperty ("startNote", 60);
     snapZero = s.getProperty ("snapZero", true);
     snapGrid = s.getProperty ("snapGrid", true);
+    sliceInView = s.getProperty ("sliceInView", false);
     const File f (s.getProperty ("file").toString());
     if (f.existsAsFile())
     {
