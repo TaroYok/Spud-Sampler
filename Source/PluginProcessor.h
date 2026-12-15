@@ -61,6 +61,7 @@ public:
     KeyMap keyMap = KeyMap::allKeys;
     int startNote = 60;
     bool snapZero = true, snapGrid = true;
+    bool sliceInView = false;            // auto-slice only the zoomed-in part (else the whole file, up to 128)
     void edited();                       // call after changing slices: re-renders and refreshes
     void pushUndo();                     // call before an edit
     void undo(), redo();
@@ -68,7 +69,9 @@ public:
     bool canRedo() const { return ! redoStack.empty(); }
     int snap (int pos) const;            // grid then zero crossing, as switched on
     void addMarker (int pos);            // returns via slices; keeps them sorted and remapped
-    void autoSlice (float sensitivity);  // transients: 0 dull .. 1 sharp
+    // transients: 0 dull (phrases) .. 0.5 medium (words) .. 1 sharp (syllables). Only slices in [from, to)
+    // are replaced; to < 0 means the end of the file.
+    void autoSlice (float sensitivity, int from = 0, int to = -1);
     void gridSlice (double beats);
     void remap();                        // reassign keys with keyMap from startNote
     void autoAssign();                   // undoable remap: every slice back to its key in order

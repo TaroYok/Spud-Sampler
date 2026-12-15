@@ -46,6 +46,8 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     void zoomAll() { viewStart = 0; viewLen = 0; }
     void zoom (double start, double len) { viewStart = start; viewLen = len; repaint(); }
+    bool zoomed() const { return viewLen > 0; }
+    juce::Range<int> visibleRange() const;     // samples on screen
     double viewFirstSample() const { return viewStart; }
     juce::Rectangle<float> scrollTrack() const;   // the slim left-right scrollbar along the bottom
     void scrollTo (float thumbX);                 // thumb's left edge, in pixels
