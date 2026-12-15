@@ -20,6 +20,7 @@ project, or print it to a new file.
 - **MIDI mapping**: slices map upward from middle C (C5 in FL Studio's naming) onto all keys, white keys or black
   keys. Click a slice's Key button and play a key to assign it, or let Keys > "Assign by playing" walk you through
   every slice.
+- **Mono**: Keys > "Mono: one slice at a time" makes every new hit cut whatever is playing.
 - **Per slice**: gain, a one-knob low/high-pass filter, attack, release, pitch, fine tune, reverse, one-shot or gate,
   poly, and cut groups.
 - **Play at**: follow the DAW's tempo (Sync) or set one, and shift the key by up to 24 semitones plus cents.

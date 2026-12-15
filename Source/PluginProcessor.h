@@ -61,6 +61,8 @@ public:
     KeyMap keyMap = KeyMap::allKeys;
     int startNote = 60;
     bool snapZero = true, snapGrid = true;
+    std::atomic<bool> monoMode { false };
+    int voicesPlaying() const { return (int) std::count_if (voices.begin(), voices.end(), [] (auto& v) { return v.active(); }); }    // one slice at a time: every new hit cuts whatever is playing
     bool sliceInView = false;            // auto-slice only the zoomed-in part (else the whole file, up to 128)
     void edited();                       // call after changing slices: re-renders and refreshes
     void pushUndo();                     // call before an edit
