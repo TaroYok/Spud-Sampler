@@ -50,6 +50,7 @@ public:
     juce::Range<int> visibleRange() const;     // samples on screen
     double viewFirstSample() const { return viewStart; }
     juce::Rectangle<float> scrollTrack() const;   // the slim left-right scrollbar along the bottom
+    juce::Rectangle<float> stemPill (int i) const;   // i: 0 vocals, 1 drums, 2 bass, 3 melody; bottom right, once stems exist
     void scrollTo (float thumbX);                 // thumb's left edge, in pixels
 private:
     double toSample (float x) const;
@@ -141,6 +142,7 @@ private:
     void showSnapMenu();
     void showKeysMenu();
     void showSettingsMenu();
+    void stemsClicked();
     void showKeyMenu();
     void editBpm();
     void setUiScaleIndex (int);
@@ -157,7 +159,8 @@ private:
     Info info { *this };
 
     juce::TextButton loadBtn { "Load" }, sliceBtn { "Auto-slice" }, clearBtn { "Clear" }, assignBtn { "Auto-assign" }, snapBtn { "Snap" }, keysBtn { "Keys" },
-                     undoBtn { "Undo" }, redoBtn { "Redo" }, settingsBtn { "Settings" };
+                     undoBtn { "Undo" }, redoBtn { "Redo" }, settingsBtn { "Settings" },
+                     stemsBtn { "Stems" };
     juce::ToggleButton syncBtn { "Sync" };
     DragOut midiOut, wavOut;
 

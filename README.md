@@ -29,6 +29,11 @@ project, or print it to a new file.
   get that slice as a WAV.
 - **Print**: renders the whole file at the current tempo and key to `Documents/Spud Samples`. Click it to print the
   file and show it, or drag it straight into the DAW. An earlier print is never overwritten.
+- **Stems**: splits the file into vocals, drums, bass and melody, like Serato Sample. It warns how long it will take
+  first (about 0.65 x the file's length on a laptop CPU), runs in the background, and saves the stems in
+  `%LOCALAPPDATA%\Spud Sampler\Stems`, so each file is only separated once. The first time, it downloads the 166 MB
+  HTDemucs model to `%LOCALAPPDATA%\Spud Sampler\Models`. Click a stem pill to turn it on or off, right-click to solo
+  it; slices, Print and drag-out all follow the mix. Stems > Print stems writes each stem that's on.
 - The look is Potato EQ's neon on black glass, with the Topography and Soft black pearl themes and sizes from 75%
   to 125%.
 
@@ -43,9 +48,13 @@ The built plugin is at `build/SpudSampler_artefacts/Release/VST3/Spud Sampler.vs
 `C:\Program Files\Common Files\VST3\`.
 
 On Linux, add `-DSPUD_HEADLESS_LINUX=ON -DSPUD_BUILD_HARNESS=ON` and run `xvfb-run spud_harness docs/screenshot.png`
-for the end-to-end checks and screenshots.
+for the end-to-end checks and screenshots. Set `SPUD_STEM_MODEL` to a downloaded `htdemucs_fp16weights.onnx` to also
+run the real stem model in `spud_tests` and `spud_harness`.
 
 ## Licence
 AGPLv3 (see LICENSE). JUCE is used under its AGPL option. Signalsmith Stretch and Signalsmith Linear are MIT
-(`third_party/`). Inter is under the SIL Open Font License (`Resources/Fonts/OFL-Inter.txt`). The panel artwork
+(`third_party/`). ONNX Runtime is MIT, downloaded when building and shipped next to the plugin binary as
+`spud_onnxruntime.dll`. The stem model is [HTDemucs](https://github.com/facebookresearch/demucs) (code MIT; its author
+says the weights are for research use), in the [ONNX export by StemSplit](https://huggingface.co/StemSplitio/htdemucs-onnx);
+it's downloaded on first use and isn't part of this repository or the installer. Inter is under the SIL Open Font License (`Resources/Fonts/OFL-Inter.txt`). The panel artwork
 comes from Potato EQ.

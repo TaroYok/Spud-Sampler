@@ -1,6 +1,10 @@
 // Offline checks for the analysis and rendering code (no JUCE). Run: spud_tests
 #include "dsp/Analysis.h"
 #include "dsp/Render.h"
+#include "dsp/Stems.h"
+#include "dsp/OnnxStems.h"
+#include <cstdlib>
+#include <filesystem>
 #include <cmath>
 #include <cstdio>
 
@@ -114,6 +118,76 @@ int main()
         CHECK (std::abs (freqOf (up.ch[0]) - 880) < 15, "+12 semitones: %.1f Hz", freqOf (up.ch[0]));
         const auto rev = renderSlice (a, 1000, 3000, 1.0, 0.0, true);
         CHECK (rev.frames() == 2000 && std::abs (rev.ch[0][1000] - a.ch[0][2000 - 1]) < 1e-6f, "reverse copies backwards");
+    }
+
+    {   // stems: a fake model that splits each chunk 10/20/30/40 % must give back the source exactly when summed,
+        // through the resampling (48 kHz here) and the chunk crossfades, with stems at the source's rate and length
+        Audio a;
+        a.sr = 48000.0;
+        a.ch.assign (2, std::vector<float> ((size_t) (3.3 * a.sr)));
+        for (int i = 0; i < a.frames(); ++i)
+        {
+            a.ch[0][(size_t) i] = (float) (0.5 * std::sin (2 * pi * 220 * i / a.sr));
+            a.ch[1][(size_t) i] = (float) (0.3 * std::sin (2 * pi * 330 * i / a.sr));
+        }
+        const int seg = 44100;   // 1 s chunks so the test crosses several joins
+        StemModel split = [seg] (const float* in, float* out)
+        {
+            for (int s = 0; s < stemCount; ++s)
+                for (int i = 0; i < 2 * seg; ++i) out[(size_t) s * 2 * seg + (size_t) i] = in[i] * 0.1f * (float) (s + 1);
+            return true;
+        };
+        int calls = 0;
+        const auto stems = separateStems (a, seg, split, [&] (float) { ++calls; return true; });
+        CHECK (stems.size() == 4 && stems[3].frames() == a.frames() && stems[3].sr == a.sr, "4 stems at the source's length and rate");
+        double err = 0;
+        for (int c = 0; c < 2 && stems.size() == 4; ++c)
+            for (int i = 500; i < a.frames() - 500; ++i)
+            {
+                float sum = 0;
+                for (auto& st : stems) sum += st.ch[(size_t) c][(size_t) i];
+                err = std::max (err, (double) std::abs (sum - a.ch[(size_t) c][(size_t) i]));
+            }
+        CHECK (err < 0.01, "stems sum back to the source (max error %.4f)", err);
+        CHECK (stems.size() == 4 && std::abs (stems[1].ch[0][48000] - 0.2f * a.ch[0][48000]) < 0.01f, "each stem keeps its share");
+        CHECK (calls >= 5, "progress reported per chunk (%d)", calls);
+        CHECK (separateStems (a, seg, split, [] (float p) { return p < 0.5f; }).empty(), "cancel stops separation");
+        CHECK (separateStems (a, seg, [] (const float*, float*) { return false; }, [] (float) { return true; }).empty(), "a failing model gives no stems");
+
+        // the real model, when SPUD_STEM_MODEL points at htdemucs_fp16weights.onnx (it isn't in the repo)
+        if (const char* m = std::getenv ("SPUD_STEM_MODEL"))
+        {
+            const auto lib = (std::filesystem::path (std::getenv ("SPUD_ORT_DIR") ? std::getenv ("SPUD_ORT_DIR") : ".") / SPUD_ORT_NAME).string();
+            OnnxStemModel onnx (lib, m, 5);
+            CHECK (onnx.error.empty(), "ONNX model loads: %s", onnx.error.c_str());
+            Audio mix;   // a kick on every beat under a held vowel-like tone
+            mix.sr = 44100.0;
+            mix.ch.assign (2, std::vector<float> ((size_t) (8 * mix.sr)));
+            for (int i = 0; i < mix.frames(); ++i)
+            {
+                const double t = i / mix.sr, b = std::fmod (t, 0.5);
+                const float v = (float) (0.8 * std::exp (-b * 30) * std::sin (2 * pi * (50 + 100 * std::exp (-b * 40)) * b)
+                                        + 0.1 * (std::sin (2 * pi * 220 * t) + 0.5 * std::sin (2 * pi * 660 * t) + 0.3 * std::sin (2 * pi * 1100 * t)));
+                mix.ch[0][(size_t) i] = mix.ch[1][(size_t) i] = v;
+            }
+            const auto real = separateStems (mix, stemSegment, [&] (const float* i, float* o) { return onnx.run (i, o); }, [] (float) { return true; });
+            CHECK (real.size() == 4, "real model separates: %s", onnx.error.c_str());
+            if (real.size() == 4)
+            {
+                double e[4] = {}, eMix = 0, eSum = 0;
+                for (int i = 0; i < mix.frames(); ++i)
+                {
+                    float sum = 0;
+                    for (int s = 0; s < 4; ++s) { e[s] += real[(size_t) s].ch[0][(size_t) i] * real[(size_t) s].ch[0][(size_t) i]; sum += real[(size_t) s].ch[0][(size_t) i]; }
+                    eMix += mix.ch[0][(size_t) i] * mix.ch[0][(size_t) i];
+                    eSum += (sum - mix.ch[0][(size_t) i]) * (sum - mix.ch[0][(size_t) i]);
+                }
+                std::printf ("real stems energy: drums %.1f bass %.1f other %.1f vocals %.1f, residual %.1f dB\n", 10 * std::log10 (e[0] / eMix),
+                             10 * std::log10 (e[1] / eMix), 10 * std::log10 (e[2] / eMix), 10 * std::log10 (e[3] / eMix), 10 * std::log10 (eSum / eMix));
+                CHECK (e[0] > e[2] && e[0] > e[3], "the kicks land in the drums stem");
+                CHECK (eSum < eMix * 0.1, "real stems add up to the mix within 10 dB");
+            }
+        }
     }
 
     std::printf (failures ? "%d check(s) failed\n" : "all checks passed\n", failures);
