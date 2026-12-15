@@ -98,13 +98,14 @@ SpudEditor::SpudEditor (SpudProcessor& p)
 
     addAndMakeVisible (glass);
     glass.addAndMakeVisible (header);
-    for (auto* b : { &loadBtn, &sliceBtn, &clearBtn, &snapBtn, &keysBtn, &assignBtn, &undoBtn, &redoBtn, &settingsBtn }) glass.addAndMakeVisible (b);
+    for (auto* b : { &loadBtn, &sliceBtn, &clearBtn, &snapBtn, &keysBtn, &assignBtn, &undoBtn, &redoBtn, &settingsBtn, &stemsBtn }) glass.addAndMakeVisible (b);
     glass.addAndMakeVisible (syncBtn);
     glass.addAndMakeVisible (midiOut);
     glass.addAndMakeVisible (wavOut);
     midiOut.setTooltip ("Drag the chop into the piano roll: one note per slice, in the original order. Click to show the file.");
     wavOut.setTooltip ("Print the whole file at the current tempo and key to Documents/Spud Samples. Click to print and show it, or drag it straight into the DAW.");
     syncBtn.setTooltip ("Follow the DAW's tempo");
+    stemsBtn.setTooltip ("Split the file into vocals, drums, bass and melody, then turn each on or off. Runs in the background.");
     glass.addAndMakeVisible (wave);
     glass.addAndMakeVisible (strip);
     for (auto* k : { &kGain, &kFilter, &kAttack, &kRelease, &kSemis, &kCents }) strip.addAndMakeVisible (k);
@@ -128,6 +129,7 @@ SpudEditor::SpudEditor (SpudProcessor& p)
     assignBtn.onClick = [this] { proc.autoAssign(); };
     keysBtn.onClick = [this] { showKeysMenu(); };
     settingsBtn.onClick = [this] { showSettingsMenu(); };
+    stemsBtn.onClick = [this] { stemsClicked(); };
     undoBtn.onClick = [this] { proc.undo(); };
     redoBtn.onClick = [this] { proc.redo(); };
 
@@ -237,6 +239,7 @@ void SpudEditor::resized()
     place (settingsBtn, 76);
     place (wavOut, 66);
     place (midiOut, 64);
+    place (stemsBtn, 70);
     place (syncBtn, 70);
     x -= 10;
     place (redoBtn, 54);
@@ -307,7 +310,7 @@ void SpudEditor::refresh()
     undoBtn.setEnabled (proc.canUndo());
     redoBtn.setEnabled (proc.canRedo());
     const bool has = proc.source != nullptr;
-    for (Component* c : std::initializer_list<Component*> { &sliceBtn, &clearBtn, &assignBtn, &midiOut, &wavOut, &halfBtn, &doubleBtn, &tapBtn, &bpmEditBtn, &keyBtn })
+    for (Component* c : std::initializer_list<Component*> { &sliceBtn, &clearBtn, &assignBtn, &midiOut, &wavOut, &stemsBtn, &halfBtn, &doubleBtn, &tapBtn, &bpmEditBtn, &keyBtn })
         c->setEnabled (has);
     glass.repaint();
 }
@@ -360,6 +363,40 @@ void SpudEditor::editBpm()
         const double v = w->getTextEditorContents ("bpm").getDoubleValue();
         safe->proc.bpmOverride = r == 2 ? 0.0 : (v >= 20 && v <= 400 ? v : safe->proc.bpmOverride);
         safe->proc.edited();
+    }), true);
+}
+
+void SpudEditor::stemsClicked()
+{
+    if (proc.stemPhase() != SpudProcessor::StemPhase::idle) { proc.cancelStems(); return; }
+    if (proc.stemsReady())
+    {
+        PopupMenu m;
+        m.addItem (1, "Print stems (each one that's on)");
+        m.addItem (2, "All stems on");
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&stemsBtn).withMinimumWidth (190), [this] (int r)
+        {
+            if (r == 1) if (const auto f = proc.printStems(); f.existsAsFile()) f.revealToUser();
+            if (r == 2) for (int s = 0; s < SpudProcessor::numStems; ++s) proc.setStemOn (s, true);
+        });
+        return;
+    }
+    // warn about the wait (and the one-time download) before starting
+    const double secs = proc.stemSecondsEstimate();
+    const String wait = secs < 90 ? "about " + String (jmax (10, roundToInt (secs / 10) * 10)) + " seconds"
+                                  : "about " + String (roundToInt (secs / 60)) + " minutes";
+    String msg = "Splitting this file into vocals, drums, bass and melody takes " + wait
+               + " on a laptop CPU. It runs in the background, so you can keep working, and it's saved so it only happens once per file.";
+    if (! SpudProcessor::stemModelInstalled())
+        msg << "\n\nThe first time, Spud Sampler also downloads the 166 MB stem model (HTDemucs).";
+    auto* w = new AlertWindow ("Separate stems", msg, MessageBoxIconType::NoIcon, this);
+    w->setLookAndFeel (&lnf);
+    w->addButton ("Separate", 1, KeyPress (KeyPress::returnKey));
+    w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+    SafePointer<SpudEditor> safe (this);
+    w->enterModalState (true, ModalCallbackFunction::create ([safe] (int r)
+    {
+        if (safe != nullptr && r == 1) safe->proc.separateStems();
     }), true);
 }
 
@@ -543,6 +580,7 @@ void SpudEditor::timerCallback()
 
     if (std::abs (light - before) > 0.0005f || std::abs (pump - lastPump) > 0.01f) { glass.repaint(); lastPump = pump; }
     else { info.repaint(); }
+    stemsBtn.setButtonText (proc.stemPhase() != SpudProcessor::StemPhase::idle ? "Cancel" : "Stems");
     wave.repaint();
     pads.repaint();
     kTarget.repaint();
@@ -722,6 +760,18 @@ int WaveView::markerNear (float x, float y) const
 
 static constexpr float scrollH = 14.0f;
 
+// stem pills, left to right: vocals, drums, bass, melody (the model's indices are 3, 0, 1, 2)
+static int stemFor (int pill) { static const int s[] = { 3, 0, 1, 2 }; return s[pill]; }
+static const char* const stemLabel[] = { "VOX", "DRUMS", "BASS", "MELODY" };
+static Colour stemColour (int pill) { static const int band[] = { 3, 1, 4, 2 }; return neon::bandColour (band[pill]); }   // rose, cyan, lime, amber
+
+Rectangle<float> WaveView::stemPill (int i) const
+{
+    const auto r = getLocalBounds().toFloat().withTrimmedBottom (scrollH);
+    const float w = 58, h = 18, gap = 6;
+    return { r.getRight() - 8 - (4 - i) * (w + gap) + gap, r.getBottom() - h - 2, w, h };
+}
+
 Rectangle<float> WaveView::scrollTrack() const { return getLocalBounds().toFloat().removeFromBottom (scrollH).reduced (6, 3); }
 
 Rectangle<float> WaveView::scrollThumb() const
@@ -817,10 +867,49 @@ void WaveView::paint (Graphics& g)
                 g.drawVerticalLine ((int) px, 22, r.getBottom());
             }
     }
+    // hint line, or what the stems are doing
+    const auto phase = p.stemPhase();
+    auto hint = r.toNearestInt().removeFromBottom (18).withTrimmedLeft (8);
     g.setFont (neon::font (11.0f));
-    g.setColour (neon::textFaint);
-    g.drawText ("Double-click to add a marker, drag its tab to move it, right-click for more. Scroll to zoom, drag the bar below to move.",
-                r.toNearestInt().removeFromBottom (18).withTrimmedLeft (8), Justification::centredLeft);
+    if (phase != SpudProcessor::StemPhase::idle)
+    {
+        const int pct = roundToInt (p.stemProgress() * 100);
+        const String what = phase == SpudProcessor::StemPhase::downloading ? "Downloading the stem model" : phase == SpudProcessor::StemPhase::loading ? "Loading saved stems" : "Separating stems";
+        auto bar = hint.toFloat().withTrimmedRight (8).removeFromBottom (3);
+        g.setColour (Colours::white.withAlpha (0.06f));
+        g.fillRoundedRectangle (bar, 1.5f);
+        g.setColour (neon::violet);
+        g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * p.stemProgress()), 1.5f);
+        g.setColour (neon::textMid);
+        g.drawText (what + "  " + String (pct) + "%   (Cancel stops it)", hint.withTrimmedBottom (4), Justification::centredLeft);
+    }
+    else if (p.stemError.isNotEmpty())
+    {
+        g.setColour (neon::rose);
+        g.drawText (p.stemError, hint, Justification::centredLeft);
+    }
+    else
+    {
+        g.setColour (neon::textFaint);
+        g.drawText (p.stemsReady() ? "Click a stem to turn it on or off, right-click to solo it." :
+                                     "Double-click to add a marker, drag its tab to move it, right-click for more. Scroll to zoom, drag the bar below to move.",
+                    hint, Justification::centredLeft);
+    }
+    if (p.stemsReady())
+        for (int i = 0; i < 4; ++i)
+        {
+            const int st = stemFor (i);
+            const auto pill = stemPill (i);
+            const auto c = stemColour (i);
+            const bool on = p.stemOn[st];
+            g.setColour (on ? c.withAlpha (0.22f) : Colours::white.withAlpha (0.04f));
+            g.fillRoundedRectangle (pill, pill.getHeight() * 0.5f);
+            g.setColour (on ? c.withAlpha (0.95f) : neon::hairline);
+            g.drawRoundedRectangle (pill, pill.getHeight() * 0.5f, on ? 1.4f : 0.8f);
+            g.setFont (neon::font (10.5f, true));
+            g.setColour (on ? neon::text : neon::textOff);
+            g.drawText (stemLabel[i], pill, Justification::centred);
+        }
 
     // scrollbar: a glass track with a violet thumb showing the part in view
     const auto t = scrollTrack(), th = scrollThumb();
@@ -855,6 +944,14 @@ void WaveView::mouseDown (const MouseEvent& e)
         scrollTo (e.position.x - grabX);
         return;
     }
+    if (p.stemsReady())
+        for (int i = 0; i < 4; ++i)
+            if (stemPill (i).contains (e.position))
+            {
+                if (e.mods.isPopupMenu()) p.soloStem (stemFor (i));
+                else p.setStemOn (stemFor (i), ! p.stemOn[stemFor (i)]);
+                return;
+            }
     const int s = p.sliceAt ((int) toSample ((float) e.x));
     if (e.mods.isPopupMenu()) { const int m = markerNear ((float) e.x, (float) e.y); ed.showSliceMenu (m > 0 ? m : s); return; }
     dragMarker = markerNear ((float) e.x, (float) e.y);

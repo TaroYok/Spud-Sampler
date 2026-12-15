@@ -136,6 +136,55 @@ int main (int argc, char** argv)
         check (waitFor ([&] { return ! q.isLoading() && q.source != nullptr; }, 20000) && q.slices.size() == p.slices.size()
                    && q.slices[3].start == p.slices[3].start && q.keyMap == KeyMap::whiteKeys, "state round-trip");
 
+        {   // stems: hand in fake ones (70 % drums, 10 % each of the rest), turn them on and off, solo, save, print
+            auto part = [&] (float k)
+            {
+                auto a = std::make_shared<spud::Audio> (*p.source);
+                for (auto& c : a->ch) for (auto& x : c) x *= k;
+                return std::shared_ptr<const spud::Audio> (a);
+            };
+            const auto full = p.source;
+            const float fullPeak = FloatVectorOperations::findMaximum (full->ch[0].data(), full->frames());
+            p.installStems ({ part (0.7f), part (0.1f), part (0.1f), part (0.1f) });
+            check (p.stemsReady() && p.source == full, "all stems on plays the file itself");
+            p.setStemOn (0, false);
+            const float noDrums = FloatVectorOperations::findMaximum (p.source->ch[0].data(), p.frames());
+            check (std::abs (noDrums - 0.3f * fullPeak) < 0.01f, "drums off leaves 30 % (" + String (noDrums / fullPeak, 3) + ")");
+            check (waitFor ([&] { auto b = p.currentBank(); return b && b->audio.size() == p.slices.size()
+                                         && FloatVectorOperations::findMaximum (b->audio[0]->ch[0].data(), b->audio[0]->frames()) < 0.4f * fullPeak; }, 20000),
+                   "slices re-render from the stem mix");
+            p.soloStem (3);
+            check (! p.stemOn[0] && ! p.stemOn[1] && ! p.stemOn[2] && p.stemOn[3], "right-click solos vocals");
+            MemoryBlock st;
+            p.getStateInformation (st);
+            check (String::fromUTF8 ((const char*) st.getData() + 8, (int) st.getSize() - 8).contains ("stemOn=\"0001\""), "stems on/off saved with the project");
+            const auto ps = p.printStems();
+            check (ps.existsAsFile() && ps.getFileName().contains ("Vocals"), "Print stems writes the vocals: " + ps.getFileName());
+            ps.deleteFile();
+            p.soloStem (3);
+            check (p.stemOn[0] && p.stemOn[1] && p.stemOn[2] && p.stemOn[3] && p.source == full, "solo again turns everything back on");
+            check (p.stemSecondsEstimate() > 5 && p.stemSecondsEstimate() < 9, "time warning estimate " + String (p.stemSecondsEstimate(), 1) + " s for a 10 s file");
+
+            // the whole job with the real model, when SPUD_STEM_MODEL points at it: separate, cache, and reload from the cache
+            if (const char* m = std::getenv ("SPUD_STEM_MODEL"))
+            {
+                const auto models = File::getSpecialLocation (File::userApplicationDataDirectory).getChildFile ("Spud Sampler/Models");
+                models.createDirectory();
+                File (m).copyFileTo (models.getChildFile ("htdemucs_fp16weights.onnx"));
+                SpudProcessor r;
+                r.loadFile (loop);
+                waitFor ([&] { return ! r.isLoading() && r.source != nullptr; }, 20000);
+                r.separateStems();
+                check (waitFor ([&] { return r.stemsReady() || r.stemError.isNotEmpty(); }, 300000) && r.stemsReady(), "real separation: " + r.stemError);
+                r.setStemOn (0, false);   // drums off: the kicks go, so the mix gets much quieter
+                const float rest = FloatVectorOperations::findMaximum (r.source->ch[0].data(), r.frames());
+                check (rest < 0.6f * fullPeak, "drums off removes the kicks (" + String (rest / fullPeak, 2) + " of the peak left)");
+                SpudProcessor again;
+                again.loadFile (loop);
+                check (waitFor ([&] { return again.stemsReady(); }, 30000), "reloading the file brings its stems back from the cache");
+            }
+        }
+
         {   // a whole song: 4 minutes loads as one slice, plays at the project tempo, and prints straight from the render
             const auto song = makeLoop (384, "spud test song 96bpm.wav");
             SpudProcessor sp;
@@ -152,7 +201,8 @@ int main (int argc, char** argv)
             song.deleteFile();
         }
 
-        // screenshot: lights on, a slice selected
+        // screenshot: lights on, a slice selected (stems shown separately below)
+        const auto keepStems = p.stemsReady();
         std::unique_ptr<AudioProcessorEditor> ed (p.createEditor());
         auto* e = dynamic_cast<SpudEditor*> (ed.get());
         e->select (5);
@@ -226,6 +276,20 @@ int main (int argc, char** argv)
             FileOutputStream ms (f);
             PNGImageFormat().writeImageToStream (img, ms);
             check (f.getSize() > 1000, "menu drawing " + f.getFileName());
+        }
+        {   // stems split, with drums off
+            auto part = [&] (float k)
+            {
+                auto a = std::make_shared<spud::Audio> (*p.source);
+                for (auto& c : a->ch) for (auto& x : c) x *= k;
+                return std::shared_ptr<const spud::Audio> (a);
+            };
+            if (! keepStems) p.installStems ({ part (0.7f), part (0.1f), part (0.1f), part (0.1f) });
+            e->waveView().zoomAll();
+            p.setStemOn (0, false);
+            waitFor ([] { return false; }, 300);
+            shoot (*ed, "stems", out);
+            p.setStemOn (0, true);
         }
         SpudProcessor empty;
         std::unique_ptr<AudioProcessorEditor> ed2 (empty.createEditor());

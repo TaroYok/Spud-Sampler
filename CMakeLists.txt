@@ -54,9 +54,35 @@ file(GLOB SPUD_ART CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/Resources/Art/*
 juce_add_binary_data(SpudArt NAMESPACE ArtData HEADER_NAME ArtData.h SOURCES ${SPUD_ART})
 set_target_properties(SpudFonts SpudArt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# Analysis and rendering: plain C++ shared by the plugin and the tests
-add_library(spud_dsp STATIC Source/dsp/Analysis.cpp)
+# ONNX Runtime (MIT) for stem separation: headers to build against, and its library, which the plugin loads at run
+# time from a renamed copy next to its binary (spud_onnxruntime.dll / .so). Downloaded at configure time, never committed.
+# shortcut: macOS gets the headers only, so Stems says it can't load there; add the osx-universal2 build when a Mac build is wanted
+include(FetchContent)
+if (WIN32)
+    FetchContent_Declare(onnxruntime
+        URL https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip
+        URL_HASH SHA256=aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127 DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+else()
+    FetchContent_Declare(onnxruntime
+        URL https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz
+        URL_HASH SHA256=bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503 DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+endif()
+FetchContent_MakeAvailable(onnxruntime)   # no CMakeLists inside: this only downloads and unpacks
+set(SPUD_ORT_LIB ${onnxruntime_SOURCE_DIR}/lib/${CMAKE_SHARED_LIBRARY_PREFIX}onnxruntime${CMAKE_SHARED_LIBRARY_SUFFIX})
+set(SPUD_ORT_NAME spud_onnxruntime${CMAKE_SHARED_LIBRARY_SUFFIX})
+function(spud_copy_ort target)
+    if (EXISTS ${SPUD_ORT_LIB} AND NOT APPLE)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SPUD_ORT_LIB} $<TARGET_FILE_DIR:${target}>/${SPUD_ORT_NAME})
+    endif()
+endfunction()
+
+# Analysis, rendering and stems: plain C++ shared by the plugin and the tests
+add_library(spud_dsp STATIC Source/dsp/Analysis.cpp Source/dsp/OnnxStems.cpp)
 target_include_directories(spud_dsp PUBLIC Source third_party/signalsmith-stretch/include third_party/signalsmith-linear/include)
+target_include_directories(spud_dsp PRIVATE ${onnxruntime_SOURCE_DIR}/include)
+target_compile_definitions(spud_dsp PUBLIC SPUD_ORT_NAME="${SPUD_ORT_NAME}")
+target_link_libraries(spud_dsp PUBLIC ${CMAKE_DL_LIBS})
 target_compile_features(spud_dsp PUBLIC cxx_std_20)
 set_target_properties(spud_dsp PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -72,11 +98,14 @@ if (SPUD_HEADLESS_LINUX)
     target_compile_definitions(SpudSampler PUBLIC ${SPUD_HEADLESS_DEFINES})
 endif()
 target_link_libraries(SpudSampler
-    PRIVATE spud_dsp SpudFonts SpudArt juce::juce_audio_utils juce::juce_dsp
+    PRIVATE spud_dsp SpudFonts SpudArt juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags juce::juce_recommended_warning_flags)
 
 # Exploit-mitigation flags for the shipped binaries
 foreach (t SpudSampler SpudSampler_VST3 SpudSampler_AU SpudSampler_Standalone)
+    if (TARGET ${t} AND NOT t STREQUAL SpudSampler)
+        spud_copy_ort(${t})
+    endif()
     if (TARGET ${t})
         if (MSVC)
             target_compile_options(${t} PRIVATE /guard:cf)
@@ -89,6 +118,7 @@ endforeach()
 
 add_executable(spud_tests tests/DspTests.cpp)
 target_link_libraries(spud_tests PRIVATE spud_dsp)
+spud_copy_ort(spud_tests)
 enable_testing()
 add_test(NAME dsp COMMAND spud_tests)
 
@@ -96,5 +126,6 @@ if (SPUD_BUILD_HARNESS)
     juce_add_console_app(spud_harness PRODUCT_NAME "SpudHarness")
     target_sources(spud_harness PRIVATE tests/Harness.cpp ${SPUD_SOURCES})
     target_compile_definitions(spud_harness PRIVATE ${SPUD_DEFINES} ${SPUD_HEADLESS_DEFINES} JUCE_MODAL_LOOPS_PERMITTED=1)
-    target_link_libraries(spud_harness PRIVATE spud_dsp SpudFonts SpudArt juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+    target_link_libraries(spud_harness PRIVATE spud_dsp SpudFonts SpudArt juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography juce::juce_recommended_config_flags)
+    spud_copy_ort(spud_harness)
 endif()

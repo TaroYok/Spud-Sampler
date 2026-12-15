@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_dsp/juce_dsp.h>
+#include <juce_cryptography/juce_cryptography.h>
 #include "Slices.h"
 #include "dsp/Analysis.h"
 
@@ -78,6 +79,26 @@ public:
     void clearSlices();                  // undoable: back to one slice, the whole file
     int sliceAt (int pos) const;
 
+    // ---- stems: vocals, drums, bass and melody, separated in the background (HTDemucs on ONNX Runtime), cached on disk.
+    // Indices are the model's order: 0 drums, 1 bass, 2 other (melody), 3 vocals. Turning stems off re-renders the slices
+    // from the mix of the ones left on, so playing, Print and drag-out all follow it.
+    static constexpr int numStems = 4;
+    static const char* stemName (int s);           // "Drums", "Bass", "Melody", "Vocals"
+    enum class StemPhase { idle, downloading, separating, loading };
+    StemPhase stemPhase() const { return stemJob != nullptr && ! stemJob->done ? (StemPhase) stemJob->phase.load() : StemPhase::idle; }
+    float stemProgress() const { return stemJob != nullptr ? stemJob->progress.load() : 0.0f; }
+    bool stemsReady() const { return stems[0] != nullptr; }
+    bool stemOn[numStems] { true, true, true, true };
+    juce::String stemError;                        // the last failure, shown under the waveform
+    void separateStems();                          // downloads the model on first use, then separates (or loads the cache)
+    void cancelStems();
+    void setStemOn (int stem, bool on);
+    void soloStem (int stem);                      // that one only, or all back on if it already was the only one
+    double stemSecondsEstimate() const;            // how long separating this file should take on a laptop CPU
+    static bool stemModelInstalled();
+    void installStems (std::array<std::shared_ptr<const spud::Audio>, numStems>);   // the job (and the tests) hand stems in here
+    juce::File printStems();                       // each stem that's on, at the target tempo and key, to Spud Samples
+
     // ---- rendering and export
     struct Bank
     {
@@ -103,6 +124,14 @@ private:
     void installLoaded (const juce::File&, std::shared_ptr<const spud::Audio>, std::vector<float> mono, spud::Tempo, spud::Key,
                         std::vector<int> starts);
     void publish();                      // hands the current chop to the renderer
+    void setSource (std::shared_ptr<const spud::Audio>);   // what slices render from: the file, or its stems mixed
+    void mixStems();
+
+    std::shared_ptr<const spud::Audio> original;           // the file as loaded
+    std::array<std::shared_ptr<const spud::Audio>, numStems> stems;
+    struct StemJob { std::atomic<bool> cancel { false }, done { false }; std::atomic<int> phase { 0 }; std::atomic<float> progress { 0 }; };
+    std::shared_ptr<StemJob> stemJob;
+    void startStemJob (bool cacheOnly);
 
     mutable juce::SpinLock bankLock;
     std::shared_ptr<const Bank> bank;

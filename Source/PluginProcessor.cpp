@@ -1,6 +1,8 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "dsp/Render.h"
+#include "dsp/Stems.h"
+#include "dsp/OnnxStems.h"
 
 using namespace juce;
 
@@ -96,7 +98,7 @@ SpudProcessor::SpudProcessor()
     renderer = std::make_unique<Renderer> (*this);
 }
 
-SpudProcessor::~SpudProcessor() { renderer = nullptr; *alive = false; }
+SpudProcessor::~SpudProcessor() { cancelStems(); renderer = nullptr; *alive = false; }
 
 bool SpudProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 {
@@ -176,6 +178,11 @@ void SpudProcessor::installLoaded (const File& f, std::shared_ptr<const spud::Au
                                    std::vector<int> starts)
 {
     file = f;
+    cancelStems();
+    stems = {};
+    stemError = {};
+    for (auto& on : stemOn) on = true;
+    original = a;
     source = std::move (a);
     mono = std::move (m);
     peaks.assign ((size_t) (frames() / peakStep + 1), 0.0f);
@@ -202,6 +209,8 @@ void SpudProcessor::installLoaded (const File& f, std::shared_ptr<const spud::Au
                 x.poly = c.getProperty ("poly", false); x.cutGroup = c.getProperty ("cutGroup", 0);
                 slices.push_back (x);
             }
+        const auto on = s.getProperty ("stemOn", "1111").toString();
+        for (int i = 0; i < numStems; ++i) stemOn[i] = on[i] != '0';
         pendingState = {};
     }
     else
@@ -214,6 +223,7 @@ void SpudProcessor::installLoaded (const File& f, std::shared_ptr<const spud::Au
         remap();
     }
     edited();
+    startStemJob (true);   // stems separated before come straight back from the cache
 }
 
 // ---------------------------------------------------------------- the chop
@@ -458,6 +468,222 @@ void SpudProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
             playing[v.slice] = (float) (v.pos / jmax (1, v.audio->frames()));
 }
 
+// ---------------------------------------------------------------- stems
+// HTDemucs v4 (Meta, code MIT; weights for research use), exported to ONNX by StemSplit. Downloaded on first use,
+// never shipped in the installer or the repo.
+static const char* const stemModelUrl = "https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs_fp16weights.onnx";
+static const char* const stemModelSha256 = "d05c269d0178d2a72ad484b10b11dd370193fc923201c3b27a99f848745db70a";
+constexpr double stemModelMB = 166.0;
+constexpr double stemSecondsPerSecond = 0.65;   // measured 0.57-0.63 on an i7-9750H (Dec 2026), rounded up
+
+static File spudDataFolder()
+{
+   #if JUCE_WINDOWS
+    return File::getSpecialLocation (File::windowsLocalAppData).getChildFile ("Spud Sampler");
+   #else
+    return File::getSpecialLocation (File::userApplicationDataDirectory).getChildFile ("Spud Sampler");
+   #endif
+}
+static File stemModelFile() { return spudDataFolder().getChildFile ("Models").getChildFile ("htdemucs_fp16weights.onnx"); }
+
+// one folder per file (path, size and date), so an edited file is separated again
+static File stemCacheFolder (const File& f)
+{
+    const auto id = f.getFullPathName() + "|" + String (f.getSize()) + "|" + String (f.getLastModificationTime().toMilliseconds());
+    // shortcut: the cache is never trimmed (about 60 MB per 3-minute song); add a size cap if it grows a problem
+    return spudDataFolder().getChildFile ("Stems").getChildFile (String::toHexString (id.hashCode64()));
+}
+
+const char* SpudProcessor::stemName (int s)
+{
+    static const char* const names[numStems] = { "Drums", "Bass", "Melody", "Vocals" };
+    return names[jlimit (0, numStems - 1, s)];
+}
+
+bool SpudProcessor::stemModelInstalled() { return stemModelFile().existsAsFile(); }
+
+double SpudProcessor::stemSecondsEstimate() const
+{
+    return original == nullptr ? 0.0 : original->frames() / original->sr * stemSecondsPerSecond;
+}
+
+static String downloadStemModel (const File& dest, std::atomic<bool>& cancel, std::atomic<float>& progress)
+{
+    dest.getParentDirectory().createDirectory();
+    const auto part = dest.getSiblingFile (dest.getFileName() + ".part");
+    int status = 0;
+    auto in = URL (stemModelUrl).createInputStream (URL::InputStreamOptions (URL::ParameterHandling::inAddress)
+                                                       .withConnectionTimeoutMs (20000).withNumRedirectsToFollow (8).withStatusCode (&status));
+    if (in == nullptr || status >= 400)
+        return "Couldn't download the stem model (" + String (status) + "). Check the internet connection and press Stems again.";
+    {
+        part.deleteFile();
+        FileOutputStream os (part);
+        if (! os.openedOk()) return "Couldn't write " + part.getFullPathName();
+        const auto total = in->getTotalLength();
+        HeapBlock<char> buf (1 << 16);
+        for (int64 got = 0;;)
+        {
+            if (cancel) return {};
+            const int n = in->read (buf, 1 << 16);
+            if (n <= 0) break;
+            if (! os.write (buf, (size_t) n)) return "Ran out of disk space downloading the stem model.";
+            got += n;
+            if (total > 0) progress = (float) ((double) got / (double) total);
+        }
+    }
+    if (SHA256 (part).toHexString() != stemModelSha256)
+    {
+        part.deleteFile();   // our own half-download, never a user file
+        return "The stem model download was incomplete. Press Stems to try again.";
+    }
+    return part.moveFileTo (dest) ? String() : "Couldn't save the stem model to " + dest.getFullPathName();
+}
+
+void SpudProcessor::startStemJob (bool cacheOnly)
+{
+    if (original == nullptr || file == File()) return;
+    const auto cache = stemCacheFolder (file);
+    auto cached = [cache] (int s) { return cache.getChildFile (String (spud::stemNames[s]) + ".flac"); };
+    bool haveCache = true;
+    for (int s = 0; s < numStems; ++s) haveCache = haveCache && cached (s).existsAsFile();
+    if (cacheOnly && ! haveCache) return;
+
+    cancelStems();
+    stemError = {};
+    auto job = std::make_shared<StemJob>();
+    stemJob = job;
+    std::weak_ptr<bool> weak = alive;
+    const auto src = original;
+    const auto lib = File::getSpecialLocation (File::currentApplicationFile).getSiblingFile (SPUD_ORT_NAME);
+    Thread::launch ([this, job, weak, src, cache, cached, haveCache, lib]
+    {
+        std::array<std::shared_ptr<const spud::Audio>, numStems> out;
+        String error;
+        if (haveCache)
+        {
+            job->phase = (int) StemPhase::loading;
+            AudioFormatManager fm;
+            fm.registerBasicFormats();
+            for (int s = 0; s < numStems && error.isEmpty(); ++s)
+            {
+                std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (cached (s)));
+                if (r == nullptr || (int) r->lengthInSamples != src->frames()) { error = "The saved stems don't match this file. Press Stems to separate it again."; break; }
+                AudioBuffer<float> b ((int) r->numChannels, (int) r->lengthInSamples);
+                r->read (&b, 0, b.getNumSamples(), 0, true, true);
+                auto a = std::make_shared<spud::Audio>();
+                a->sr = src->sr;
+                for (int c = 0; c < b.getNumChannels(); ++c) a->ch.emplace_back (b.getReadPointer (c), b.getReadPointer (c) + b.getNumSamples());
+                out[(size_t) s] = a;
+                job->progress = (float) (s + 1) / numStems;
+            }
+        }
+        else
+        {
+            const auto model = stemModelFile();
+            if (! model.existsAsFile())
+            {
+                job->phase = (int) StemPhase::downloading;
+                error = downloadStemModel (model, job->cancel, job->progress);
+            }
+            if (error.isEmpty() && ! job->cancel)
+            {
+                job->phase = (int) StemPhase::separating;
+                job->progress = 0;
+                spud::OnnxStemModel onnx (lib.getFullPathName().toStdString(), model.getFullPathName().toStdString(),
+                                          jlimit (1, 5, SystemStats::getNumCpus() - 1));   // 5 ran as fast as 12; leave the DAW a core
+                auto split = onnx.error.empty() ? spud::separateStems (*src, spud::stemSegment, [&] (const float* i, float* o) { return onnx.run (i, o); },
+                                                                        [&] (float p) { job->progress = p; return ! job->cancel.load(); })
+                                                : std::vector<spud::Audio>();
+                if (! onnx.error.empty()) error = "Stems failed: " + String (onnx.error);
+                if (split.size() == numStems)
+                {
+                    cache.createDirectory();
+                    for (int s = 0; s < numStems; ++s)
+                    {
+                        FlacAudioFormat flac;
+                        auto f = cached (s);
+                        f.deleteFile();
+                        std::unique_ptr<OutputStream> os (f.createOutputStream());
+                        if (os != nullptr)
+                            if (std::unique_ptr<AudioFormatWriter> w (flac.createWriterFor (os.get(), src->sr, 2, 16, {}, 0)); w != nullptr)
+                            {
+                                os.release();
+                                const float* ptrs[] = { split[(size_t) s].ch[0].data(), split[(size_t) s].ch[1].data() };
+                                w->writeFromFloatArrays (ptrs, 2, split[(size_t) s].frames());
+                            }
+                        out[(size_t) s] = std::make_shared<const spud::Audio> (std::move (split[(size_t) s]));
+                    }
+                }
+            }
+        }
+        const bool ok = out[numStems - 1] != nullptr && ! job->cancel;
+        MessageManager::callAsync ([this, weak, job, out, ok, error]
+        {
+            job->done = true;
+            if (weak.expired() || job != stemJob) return;
+            if (ok) installStems (out);
+            else if (! job->cancel) stemError = error.isNotEmpty() ? error : String ("Stems failed.");
+            if (onChanged) onChanged();
+        });
+    });
+}
+
+void SpudProcessor::separateStems() { startStemJob (false); }
+
+void SpudProcessor::cancelStems()
+{
+    if (stemJob != nullptr) stemJob->cancel = true;
+    stemJob = nullptr;
+}
+
+void SpudProcessor::installStems (std::array<std::shared_ptr<const spud::Audio>, numStems> s)
+{
+    stems = std::move (s);
+    mixStems();
+}
+
+void SpudProcessor::setStemOn (int stem, bool on)
+{
+    if (stem < 0 || stem >= numStems) return;
+    stemOn[stem] = on;
+    mixStems();
+}
+
+void SpudProcessor::soloStem (int stem)
+{
+    if (stem < 0 || stem >= numStems) return;
+    bool only = stemOn[stem];
+    for (int i = 0; i < numStems; ++i) only = only && (i == stem || ! stemOn[i]);
+    for (int i = 0; i < numStems; ++i) stemOn[i] = only || i == stem;
+    mixStems();
+}
+
+void SpudProcessor::mixStems()
+{
+    bool all = true;
+    for (bool b : stemOn) all = all && b;
+    if (! stemsReady() || all) { setSource (original); return; }
+    auto m = std::make_shared<spud::Audio>();
+    m->sr = original->sr;
+    m->ch.assign (stems[0]->ch.size(), std::vector<float> ((size_t) original->frames(), 0.0f));
+    for (int s = 0; s < numStems; ++s)
+        if (stemOn[s])
+            for (size_t c = 0; c < m->ch.size(); ++c)
+                FloatVectorOperations::add (m->ch[c].data(), stems[(size_t) s]->ch[c].data(), (int) m->ch[c].size());
+    setSource (m);
+}
+
+void SpudProcessor::setSource (std::shared_ptr<const spud::Audio> a)
+{
+    if (a == nullptr) return;
+    source = std::move (a);
+    mono = spud::mixToMono (*source);
+    peaks.assign ((size_t) (frames() / peakStep + 1), 0.0f);
+    for (size_t i = 0; i < mono.size(); ++i) peaks[i / peakStep] = jmax (peaks[i / peakStep], std::abs (mono[i]));
+    edited();
+}
+
 // ---------------------------------------------------------------- export
 File SpudProcessor::exportsFolder()
 {
@@ -507,6 +733,23 @@ juce::File SpudProcessor::exportWholeWav()
     return writeWav (exportsFolder().getChildFile (File::createLegalFileName (name)).getNonexistentSibling (false), a);
 }
 
+juce::File SpudProcessor::printStems()
+{
+    if (! stemsReady()) return {};
+    const int shift = (int) apvts.getRawParameterValue (params::keyShift)->load();
+    const double semis = shift + apvts.getRawParameterValue (params::fine)->load() / 100.0, ratio = sourceBpm() / targetBpm();
+    File last;
+    // shortcut: renders on the message thread like Print (seconds per stem for a full song); move to the renderer if that gets in the way
+    for (int s = 0; s < numStems; ++s)
+        if (stemOn[s])
+        {
+            const auto name = file.getFileNameWithoutExtension() + " " + stemName (s) + " " + String (targetBpm(), 1) + " BPM.wav";
+            last = writeWav (exportsFolder().getChildFile (File::createLegalFileName (name)).getNonexistentSibling (false),
+                             spud::renderSlice (*stems[(size_t) s], 0, stems[(size_t) s]->frames(), ratio, semis, false));
+        }
+    return last;
+}
+
 juce::File SpudProcessor::exportMidi()
 {
     if (source == nullptr || slices.empty()) return {};
@@ -550,6 +793,9 @@ void SpudProcessor::getStateInformation (MemoryBlock& dest)
     s.setProperty ("snapZero", snapZero, nullptr);
     s.setProperty ("snapGrid", snapGrid, nullptr);
     s.setProperty ("sliceInView", sliceInView, nullptr);
+    String on;
+    for (bool b : stemOn) on << (b ? "1" : "0");
+    s.setProperty ("stemOn", on, nullptr);
     for (auto& x : slices)
     {
         ValueTree c ("Slice");
