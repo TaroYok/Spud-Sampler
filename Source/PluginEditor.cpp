@@ -98,7 +98,7 @@ SpudEditor::SpudEditor (SpudProcessor& p)
 
     addAndMakeVisible (glass);
     glass.addAndMakeVisible (header);
-    for (auto* b : { &loadBtn, &sliceBtn, &snapBtn, &keysBtn, &undoBtn, &redoBtn, &settingsBtn }) glass.addAndMakeVisible (b);
+    for (auto* b : { &loadBtn, &sliceBtn, &clearBtn, &snapBtn, &keysBtn, &assignBtn, &undoBtn, &redoBtn, &settingsBtn }) glass.addAndMakeVisible (b);
     glass.addAndMakeVisible (syncBtn);
     glass.addAndMakeVisible (midiOut);
     glass.addAndMakeVisible (wavOut);
@@ -124,6 +124,8 @@ SpudEditor::SpudEditor (SpudProcessor& p)
     };
     sliceBtn.onClick = [this] { showAutoSliceMenu(); };
     snapBtn.onClick = [this] { showSnapMenu(); };
+    clearBtn.onClick = [this] { proc.clearSlices(); select (0); };
+    assignBtn.onClick = [this] { proc.autoAssign(); };
     keysBtn.onClick = [this] { showKeysMenu(); };
     settingsBtn.onClick = [this] { showSettingsMenu(); };
     undoBtn.onClick = [this] { proc.undo(); };
@@ -161,7 +163,7 @@ SpudEditor::SpudEditor (SpudProcessor& p)
         for (int i = 1; i <= 8; ++i) m.addItem (1 + i, "Group " + String (i), true, selected < (int) proc.slices.size() && proc.slices[(size_t) selected].cutGroup == i);
         m.addSeparator();
         m.addItem (20, "Put every slice in this slice's group");
-        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&cutBtn), [this] (int r)
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&cutBtn).withMinimumWidth (170), [this] (int r)
         {
             if (r <= 0 || selected >= (int) proc.slices.size()) return;
             proc.pushUndo();
@@ -232,17 +234,19 @@ void SpudEditor::resized()
     int x = L::meter.getRight();
     const int y = L::headerCentre - 15;
     auto place = [&] (Component& c, int w) { x -= w; c.setBounds (x, y, w, 30); x -= 8; };
-    place (settingsBtn, 84);
-    place (wavOut, 74);
-    place (midiOut, 78);
-    place (syncBtn, 82);
+    place (settingsBtn, 76);
+    place (wavOut, 66);
+    place (midiOut, 64);
+    place (syncBtn, 70);
     x -= 10;
-    place (redoBtn, 60);
-    place (undoBtn, 60);
-    place (keysBtn, 64);
-    place (snapBtn, 64);
-    place (sliceBtn, 96);
-    place (loadBtn, 66);
+    place (redoBtn, 54);
+    place (undoBtn, 54);
+    place (assignBtn, 90);
+    place (keysBtn, 56);
+    place (snapBtn, 56);
+    place (clearBtn, 58);
+    place (sliceBtn, 90);
+    place (loadBtn, 60);
 
     wave.setBounds (L::analyzer.withHeight (waveH));
     strip.setBounds (L::analyzer.withTrimmedTop (waveH));
@@ -303,7 +307,7 @@ void SpudEditor::refresh()
     undoBtn.setEnabled (proc.canUndo());
     redoBtn.setEnabled (proc.canRedo());
     const bool has = proc.source != nullptr;
-    for (Component* c : std::initializer_list<Component*> { &sliceBtn, &midiOut, &wavOut, &halfBtn, &doubleBtn, &tapBtn, &bpmEditBtn, &keyBtn })
+    for (Component* c : std::initializer_list<Component*> { &sliceBtn, &clearBtn, &assignBtn, &midiOut, &wavOut, &halfBtn, &doubleBtn, &tapBtn, &bpmEditBtn, &keyBtn })
         c->setEnabled (has);
     glass.repaint();
 }
@@ -371,7 +375,7 @@ void SpudEditor::showKeyMenu()
     }
     m.addSubMenu ("Major", maj);
     m.addSubMenu ("Minor", min);
-    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&keyBtn), [this] (int r)
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&keyBtn).withMinimumWidth (170), [this] (int r)
     {
         if (r == 100) proc.keyOverride = -1;
         else if (r > 0) proc.keyOverride = r - 1;
@@ -392,11 +396,11 @@ void SpudEditor::showAutoSliceMenu()
     for (int i = 0; i < 7; ++i) m.addItem (10 + i, names[i]);
     m.addSeparator();
     m.addItem (30, "One slice (clear markers)");
-    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&sliceBtn), [this, beats] (int r)
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&sliceBtn).withMinimumWidth (170), [this, beats] (int r)
     {
         if (r >= 1 && r <= 3) proc.autoSlice ((float) (r - 1) * 0.5f);
         else if (r >= 10 && r < 17) proc.gridSlice (beats[r - 10]);
-        else if (r == 30) { proc.pushUndo(); proc.slices.resize (1); proc.slices[0].start = 0; proc.remap(); proc.edited(); }
+        else if (r == 30) proc.clearSlices();
         select (0);
     });
 }
@@ -406,7 +410,7 @@ void SpudEditor::showSnapMenu()
     PopupMenu m;
     m.addItem (1, "Snap to zero crossings", true, proc.snapZero);
     m.addItem (2, "Snap to beat grid (1/16)", true, proc.snapGrid);
-    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&snapBtn), [this] (int r)
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&snapBtn).withMinimumWidth (170), [this] (int r)
     {
         if (r == 1) proc.snapZero = ! proc.snapZero;
         if (r == 2) proc.snapGrid = ! proc.snapGrid;
@@ -425,7 +429,7 @@ void SpudEditor::showKeysMenu()
     m.addSubMenu ("Starting key (" + noteName (proc.startNote) + ")", start);
     m.addSeparator();
     m.addItem (10, "Assign by playing: every slice in turn");
-    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&keysBtn), [this] (int r)
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&keysBtn).withMinimumWidth (170), [this] (int r)
     {
         if (r <= 0) return;
         if (r == 10) { startLearn (0, true); return; }
@@ -447,7 +451,7 @@ void SpudEditor::showSettingsMenu()
     m.addItem (20, "Neon pumps on loud peaks", true, neon::globalSettings().getBoolValue ("pump", true));
     m.addSeparator();
     m.addItem (30, "Open the Spud Samples folder");
-    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&settingsBtn), [this] (int r)
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&settingsBtn).withMinimumWidth (170), [this] (int r)
     {
         auto& gs = neon::globalSettings();
         if (r >= 1 && r <= 2) { gs.setValue ("theme", r - 1); gs.saveIfNeeded(); glass.repaint(); }
@@ -467,7 +471,7 @@ void SpudEditor::showSliceMenu (int s)
     m.addItem (4, "Export this slice as WAV");
     m.addSeparator();
     m.addItem (3, "Delete marker", s > 0);
-    m.showMenuAsync (PopupMenu::Options(), [this, s] (int r)
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&wave).withMousePosition().withMinimumWidth (170), [this, s] (int r)
     {
         if (s >= (int) proc.slices.size()) return;
         if (r == 1) startLearn (s, false);
@@ -616,7 +620,7 @@ void SpudEditor::Header::paint (Graphics& g)
 
     g.setFont (neon::font (12.0f));
     g.setColour (neon::textFaint);
-    g.drawText (ed.proc.file.getFileName(), (int) b.getRight() + 20, 0, 240, getHeight(), Justification::centredLeft, true);
+    g.drawText (ed.proc.file.getFileName(), (int) b.getRight() + 20, 0, jmax (0, ed.loadBtn.getX() - 12 - ((int) b.getRight() + 20)), getHeight(), Justification::centredLeft, true);
 }
 
 // ---------------------------------------------------------------- tempo, key and output column

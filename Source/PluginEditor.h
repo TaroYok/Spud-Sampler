@@ -147,7 +147,7 @@ private:
     PadRow pads { *this };
     Info info { *this };
 
-    juce::TextButton loadBtn { "Load" }, sliceBtn { "Auto-slice" }, snapBtn { "Snap" }, keysBtn { "Keys" },
+    juce::TextButton loadBtn { "Load" }, sliceBtn { "Auto-slice" }, clearBtn { "Clear" }, assignBtn { "Auto-assign" }, snapBtn { "Snap" }, keysBtn { "Keys" },
                      undoBtn { "Undo" }, redoBtn { "Redo" }, settingsBtn { "Settings" };
     juce::ToggleButton syncBtn { "Sync" };
     DragOut midiOut, wavOut;

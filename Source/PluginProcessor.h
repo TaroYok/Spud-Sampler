@@ -71,6 +71,8 @@ public:
     void autoSlice (float sensitivity);  // transients: 0 dull .. 1 sharp
     void gridSlice (double beats);
     void remap();                        // reassign keys with keyMap from startNote
+    void autoAssign();                   // undoable remap: every slice back to its key in order
+    void clearSlices();                  // undoable: back to one slice, the whole file
     int sliceAt (int pos) const;
 
     // ---- rendering and export

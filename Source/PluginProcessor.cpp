@@ -314,6 +314,23 @@ void SpudProcessor::gridSlice (double beats)
 
 void SpudProcessor::remap() { assignNotes (slices, keyMap, startNote); }
 
+void SpudProcessor::autoAssign()
+{
+    if (slices.empty()) return;
+    pushUndo();
+    remap();
+    edited();
+}
+
+void SpudProcessor::clearSlices()
+{
+    if (source == nullptr) return;
+    pushUndo();
+    slices.assign (1, Slice {});
+    remap();
+    edited();
+}
+
 // ---------------------------------------------------------------- audio
 void SpudProcessor::setBank (std::shared_ptr<const Bank> b)
 {

@@ -80,6 +80,31 @@ int main (int argc, char** argv)
         check (p.slices.size() > 17, "undo brings back the transient chop");
         p.redo();
 
+        // re-slicing replaces every old marker; Clear and Auto-assign
+        const auto chop = p.slices;
+        p.autoSlice (1.0f);
+        const auto sharp = p.slices;
+        p.addMarker (p.frames() / 3 + 777);
+        p.slices[1].note = 100;
+        p.autoSlice (1.0f);
+        bool same = p.slices.size() == sharp.size();
+        for (size_t i = 0; same && i < sharp.size(); ++i) same = p.slices[i].start == sharp[i].start && p.slices[i].note == sharp[i].note;
+        check (same, "re-slicing replaces hand-placed markers and keys (" + String ((int) p.slices.size()) + " slices)");
+        p.autoSlice (0.0f);
+        const auto dull = p.slices.size();
+        check (dull < sharp.size(), "dull after sharp gives fewer slices: " + String ((int) dull));
+        p.clearSlices();
+        check (p.slices.size() == 1 && p.slices[0].start == 0, "Clear leaves one slice, the whole file");
+        p.undo();
+        check (p.slices.size() == dull, "undo brings back the slices Clear removed");
+        auto expect = p.slices;
+        assignNotes (expect, p.keyMap, p.startNote);
+        p.slices[1].note = 100; p.slices[2].note = 30;
+        p.autoAssign();
+        check (p.slices[1].note == expect[1].note && p.slices[2].note == expect[2].note, "Auto-assign puts learned keys back in order");
+        p.slices = chop;
+        p.edited();
+
         const auto mid = p.exportMidi();
         MidiFile mf;
         FileInputStream in (mid);
@@ -148,6 +173,39 @@ int main (int argc, char** argv)
         e->select (3);
         waitFor ([] { return false; }, 100);
         shoot (*ed, "zoomed", out);
+        // a dropdown drawn with the plugin's look, as JUCE draws a menu window
+        {
+            auto& lf = ed->getLookAndFeel();
+            struct It { const char* text; bool sep, header, ticked, hasSub, hi, on; };
+            const It items[] = { { "By transients", false, true, false, false, false, true },
+                                 { "Dull (fewest slices)", false, false, false, false, false, true },
+                                 { "Medium", false, false, true, false, true, true },
+                                 { "Sharp (most slices)", false, false, false, false, false, true },
+                                 { "", true, false, false, false, false, true },
+                                 { "Grid", false, false, false, true, false, true },
+                                 { "Delete marker", false, false, false, false, false, false } };
+            const int w = 220, bdr = lf.getPopupMenuBorderSize();
+            int h = 2 * bdr;
+            for (auto& it : items) { int iw = 0, ih = 0; lf.getIdealPopupMenuItemSize (it.text, it.sep, 24, iw, ih); h += ih; }
+            Image img (Image::ARGB, w * 2, h * 2, true);
+            Graphics g (img);
+            g.addTransform (AffineTransform::scale (2.0f));
+            lf.drawPopupMenuBackground (g, w, h);
+            int y = bdr;
+            for (auto& it : items)
+            {
+                int iw = 0, ih = 0; lf.getIdealPopupMenuItemSize (it.text, it.sep, 24, iw, ih);
+                const Rectangle<int> r (bdr, y, w - 2 * bdr, ih);
+                if (it.header) lf.drawPopupMenuSectionHeader (g, r, it.text);
+                else lf.drawPopupMenuItem (g, r, it.sep, it.on, it.hi, it.ticked, it.hasSub, it.text, {}, nullptr, nullptr);
+                y += ih;
+            }
+            const auto f = out.getSiblingFile (out.getFileNameWithoutExtension() + "-menu.png");
+            f.deleteFile();
+            FileOutputStream ms (f);
+            PNGImageFormat().writeImageToStream (img, ms);
+            check (f.getSize() > 1000, "menu drawing " + f.getFileName());
+        }
         SpudProcessor empty;
         std::unique_ptr<AudioProcessorEditor> ed2 (empty.createEditor());
         waitFor ([] { return false; }, 100);
