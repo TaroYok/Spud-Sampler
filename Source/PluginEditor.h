@@ -46,13 +46,18 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     void zoomAll() { viewStart = 0; viewLen = 0; }
     void zoom (double start, double len) { viewStart = start; viewLen = len; repaint(); }
+    double viewFirstSample() const { return viewStart; }
+    juce::Rectangle<float> scrollTrack() const;   // the slim left-right scrollbar along the bottom
+    void scrollTo (float thumbX);                 // thumb's left edge, in pixels
 private:
     double toSample (float x) const;
     float toX (double s) const;
     int markerNear (float x, float y) const;   // -1 if none
+    juce::Rectangle<float> scrollThumb() const;
     SpudEditor& ed;
     double viewStart = 0, viewLen = 0;          // samples; 0 = whole file
     int dragMarker = -1, previewNote = -1;
+    float grabX = -1;                           // where the scrollbar thumb was grabbed, or -1
 };
 
 class PadRow : public juce::Component
