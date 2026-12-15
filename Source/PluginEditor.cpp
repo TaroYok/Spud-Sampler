@@ -720,10 +720,31 @@ int WaveView::markerNear (float x, float y) const
     return -1;
 }
 
+static constexpr float scrollH = 14.0f;
+
+Rectangle<float> WaveView::scrollTrack() const { return getLocalBounds().toFloat().removeFromBottom (scrollH).reduced (6, 3); }
+
+Rectangle<float> WaveView::scrollThumb() const
+{
+    const auto t = scrollTrack();
+    const double frames = jmax (1, ed.proc.frames()), len = viewLen > 0 ? viewLen : frames;
+    const float w = jmax (28.0f, (float) (len / frames) * t.getWidth());
+    return { t.getX() + (float) (viewStart / jmax (1.0, frames - len)) * (t.getWidth() - w), t.getY(), w, t.getHeight() };
+}
+
+void WaveView::scrollTo (float thumbX)
+{
+    const auto t = scrollTrack();
+    const double frames = ed.proc.frames(), len = viewLen > 0 ? viewLen : frames;
+    const float free = t.getWidth() - scrollThumb().getWidth();
+    viewStart = free > 0 ? jlimit (0.0, jmax (0.0, frames - len), (double) ((thumbX - t.getX()) / free) * (frames - len)) : 0.0;
+    repaint();
+}
+
 void WaveView::paint (Graphics& g)
 {
     auto& p = ed.proc;
-    const auto r = getLocalBounds().toFloat();
+    const auto r = getLocalBounds().toFloat().withTrimmedBottom (scrollH);
     if (p.source == nullptr || p.isLoading())
     {
         g.setFont (neon::font (15.0f));
@@ -798,12 +819,28 @@ void WaveView::paint (Graphics& g)
     }
     g.setFont (neon::font (11.0f));
     g.setColour (neon::textFaint);
-    g.drawText ("Double-click to add a marker, drag its tab to move it, right-click for more. Scroll to zoom.",
-                getLocalBounds().removeFromBottom (18).withTrimmedLeft (8), Justification::centredLeft);
+    g.drawText ("Double-click to add a marker, drag its tab to move it, right-click for more. Scroll to zoom, drag the bar below to move.",
+                r.toNearestInt().removeFromBottom (18).withTrimmedLeft (8), Justification::centredLeft);
+
+    // scrollbar: a glass track with a violet thumb showing the part in view
+    const auto t = scrollTrack(), th = scrollThumb();
+    g.setColour (Colours::white.withAlpha (0.05f));
+    g.fillRoundedRectangle (t, t.getHeight() * 0.5f);
+    g.setColour (neon::hairline);
+    g.drawRoundedRectangle (t, t.getHeight() * 0.5f, 0.8f);
+    const bool zoomed = viewLen > 0;
+    g.setColour (neon::violet.withAlpha (grabX >= 0 ? 0.95f : zoomed ? 0.7f : 0.3f));
+    g.fillRoundedRectangle (th, th.getHeight() * 0.5f);
+    if (zoomed)
+    {
+        g.setColour (neon::violet.withAlpha (0.25f));
+        g.drawRoundedRectangle (th.expanded (1.5f), th.getHeight() * 0.5f + 1.5f, 2.0f);
+    }
 }
 
 void WaveView::mouseMove (const MouseEvent& e)
 {
+    if (e.position.y >= getHeight() - scrollH) { setMouseCursor (MouseCursor::NormalCursor); return; }
     setMouseCursor (markerNear ((float) e.x, (float) e.y) > 0 ? MouseCursor::LeftRightResizeCursor : MouseCursor::NormalCursor);
 }
 
@@ -811,6 +848,13 @@ void WaveView::mouseDown (const MouseEvent& e)
 {
     auto& p = ed.proc;
     if (p.source == nullptr) return;
+    if (e.position.y >= getHeight() - scrollH)
+    {   // scrollbar: grab the thumb, or jump so the thumb centres on the click
+        const auto th = scrollThumb();
+        grabX = th.contains (e.position.x, th.getCentreY()) ? e.position.x - th.getX() : th.getWidth() * 0.5f;
+        scrollTo (e.position.x - grabX);
+        return;
+    }
     const int s = p.sliceAt ((int) toSample ((float) e.x));
     if (e.mods.isPopupMenu()) { const int m = markerNear ((float) e.x, (float) e.y); ed.showSliceMenu (m > 0 ? m : s); return; }
     dragMarker = markerNear ((float) e.x, (float) e.y);
@@ -822,6 +866,7 @@ void WaveView::mouseDown (const MouseEvent& e)
 void WaveView::mouseDrag (const MouseEvent& e)
 {
     auto& p = ed.proc;
+    if (grabX >= 0) { scrollTo (e.position.x - grabX); return; }
     if (dragMarker <= 0 || dragMarker >= (int) p.slices.size()) return;
     const int lo = p.slices[(size_t) dragMarker - 1].start + 64;
     const int hi = dragMarker + 1 < (int) p.slices.size() ? p.slices[(size_t) dragMarker + 1].start - 64 : p.frames() - 64;
@@ -831,6 +876,7 @@ void WaveView::mouseDrag (const MouseEvent& e)
 
 void WaveView::mouseUp (const MouseEvent&)
 {
+    if (grabX >= 0) { grabX = -1; repaint(); }
     if (dragMarker > 0) ed.proc.edited();
     dragMarker = -1;
     if (previewNote >= 0) ed.proc.keyboard.noteOff (1, previewNote, 0.0f);
@@ -839,7 +885,7 @@ void WaveView::mouseUp (const MouseEvent&)
 
 void WaveView::mouseDoubleClick (const MouseEvent& e)
 {
-    if (ed.proc.source == nullptr || e.y < 22) return;
+    if (ed.proc.source == nullptr || e.y < 22 || e.position.y >= getHeight() - scrollH) return;
     ed.proc.addMarker ((int) toSample ((float) e.x));
     ed.select (ed.proc.sliceAt (ed.proc.snap ((int) toSample ((float) e.x))));
 }

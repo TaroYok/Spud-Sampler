@@ -186,6 +186,13 @@ int main (int argc, char** argv)
         e->select (3);
         waitFor ([] { return false; }, 100);
         shoot (*ed, "zoomed", out);
+        auto& wv = e->waveView();
+        wv.scrollTo (wv.scrollTrack().getRight());
+        check (std::abs (wv.viewFirstSample() - p.frames() * 0.75) < 2, "scrollbar to the right end shows the last bar");
+        wv.scrollTo (wv.scrollTrack().getX() + (wv.scrollTrack().getWidth() * 0.75f) * 0.5f);
+        check (std::abs (wv.viewFirstSample() - p.frames() * 0.375) < p.frames() * 0.01, "scrollbar halfway shows the middle");
+        waitFor ([] { return false; }, 100);
+        shoot (*ed, "scrolled", out);
         // a dropdown drawn with the plugin's look, as JUCE draws a menu window
         {
             auto& lf = ed->getLookAndFeel();
