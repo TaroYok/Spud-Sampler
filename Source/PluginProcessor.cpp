@@ -376,7 +376,7 @@ void SpudProcessor::noteOn (int note, float velocity)
         if (s.note != note || b.audio[i] == nullptr) continue;
         const float fast = 1.0f / (float) (0.005 * sampleRate);
         for (auto& v : voices)
-            if (v.active() && ((s.cutGroup > 0 && v.cutGroup == s.cutGroup) || (! s.poly && v.slice == (int) i)))
+            if (v.active() && (monoMode || (s.cutGroup > 0 && v.cutGroup == s.cutGroup) || (! s.poly && v.slice == (int) i)))
             {
                 v.releasing = true;
                 v.releaseDec = jmax (v.releaseDec, fast);
@@ -796,6 +796,7 @@ void SpudProcessor::getStateInformation (MemoryBlock& dest)
     String on;
     for (bool b : stemOn) on << (b ? "1" : "0");
     s.setProperty ("stemOn", on, nullptr);
+    s.setProperty ("monoMode", monoMode.load(), nullptr);
     for (auto& x : slices)
     {
         ValueTree c ("Slice");
@@ -823,6 +824,7 @@ void SpudProcessor::setStateInformation (const void* data, int size)
     snapZero = s.getProperty ("snapZero", true);
     snapGrid = s.getProperty ("snapGrid", true);
     sliceInView = s.getProperty ("sliceInView", false);
+    monoMode = (bool) s.getProperty ("monoMode", false);
     const File f (s.getProperty ("file").toString());
     if (f.existsAsFile())
     {

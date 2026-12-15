@@ -57,7 +57,7 @@ void DragOut::mouseDrag (const MouseEvent& e)
     if (dragging || e.getDistanceFromDragStart() < 6) return;
     dragging = true;
     const auto f = makeFile();
-    if (f.existsAsFile()) DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this);
+    if (auto* ed = findParentComponentOfClass<SpudEditor>(); ed != nullptr && f.existsAsFile()) ed->dragOut (f, this);
 }
 
 void DragOut::mouseUp (const MouseEvent& e)
@@ -283,9 +283,17 @@ void SpudEditor::layoutStrip()
 
 void SpudEditor::paint (Graphics& g) { g.fillAll (neon::page); }
 
+void SpudEditor::dragOut (const File& f, Component* from)
+{
+    // a slice dragged out and let go over the plugin would otherwise load that slice in place of the whole file
+    draggingOut = true;
+    DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, from,
+                                                          [safe = SafePointer<SpudEditor> (this)] { if (safe) safe->draggingOut = false; });
+}
+
 void SpudEditor::filesDropped (const StringArray& files, int, int)
 {
-    if (files.isEmpty()) return;
+    if (files.isEmpty() || draggingOut) return;
     proc.loadFile (File (files[0]));
     wave.zoomAll();
     selected = 0;
@@ -471,11 +479,13 @@ void SpudEditor::showKeysMenu()
     for (int oct = 1; oct <= 8; ++oct) start.addItem (100 + oct * 12, "From " + noteName (oct * 12), true, proc.startNote == oct * 12);
     m.addSubMenu ("Starting key (" + noteName (proc.startNote) + ")", start);
     m.addSeparator();
+    m.addItem (20, "Mono: one slice at a time", true, proc.monoMode.load());
     m.addItem (10, "Assign by playing: every slice in turn");
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&keysBtn).withMinimumWidth (170), [this] (int r)
     {
         if (r <= 0) return;
         if (r == 10) { startLearn (0, true); return; }
+        if (r == 20) { proc.monoMode = ! proc.monoMode; return; }
         proc.pushUndo();
         if (r >= 100) proc.startNote = r - 100;
         else proc.keyMap = (KeyMap) (r - 1);
@@ -1085,7 +1095,7 @@ void PadRow::mouseDrag (const MouseEvent& e)
     if (down < 0 || dragged || e.getDistanceFromDragStart() < 8) return;
     dragged = true;
     if (const auto f = ed.proc.exportSliceWav (down); f.existsAsFile())
-        DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this);
+        ed.dragOut (f, this);
 }
 
 void PadRow::mouseUp (const MouseEvent&)

@@ -71,6 +71,20 @@ int main (int argc, char** argv)
         float peak = 0;
         for (int i = 0; i < 20; ++i) { p.processBlock (buf, midi); midi.clear(); peak = jmax (peak, buf.getMagnitude (0, 512)); }
         check (peak > 0.05f, "note 60 plays slice 1 (peak " + String (peak, 3) + ")");
+        for (int i = 0; i < 400; ++i) p.processBlock (buf, midi);   // let everything ring out
+        midi.addEvent (MidiMessage::noteOn (1, p.slices[1].note, (uint8) 110), 0);
+        midi.addEvent (MidiMessage::noteOn (1, p.slices[2].note, (uint8) 110), 100);
+        p.processBlock (buf, midi); midi.clear();
+        const int poly = p.voicesPlaying();
+        for (int i = 0; i < 400; ++i) p.processBlock (buf, midi);
+        p.monoMode = true;
+        midi.addEvent (MidiMessage::noteOn (1, p.slices[1].note, (uint8) 110), 0);
+        midi.addEvent (MidiMessage::noteOn (1, p.slices[2].note, (uint8) 110), 100);
+        p.processBlock (buf, midi); midi.clear();
+        for (int i = 0; i < 2; ++i) p.processBlock (buf, midi);
+        check (poly == 2 && p.voicesPlaying() == 1, "mono mode: a new hit cuts the last (" + String (poly) + " voices, then "
+                                                     + String (p.voicesPlaying()) + ")");
+        p.monoMode = false;
 
         p.gridSlice (1.0);
         check (p.slices.size() == 16, "grid of 1 beat gives " + String ((int) p.slices.size()) + " slices");
@@ -205,6 +219,16 @@ int main (int argc, char** argv)
         const auto keepStems = p.stemsReady();
         std::unique_ptr<AudioProcessorEditor> ed (p.createEditor());
         auto* e = dynamic_cast<SpudEditor*> (ed.get());
+        {   // a slice dragged out and let go over the plugin must not load in place of the whole file
+            const auto before = p.file;
+            const auto n = p.slices.size();
+            const auto f = p.exportSliceWav (2);
+            e->draggingOut = true;
+            e->filesDropped ({ f.getFullPathName() }, 10, 10);
+            e->draggingOut = false;
+            waitFor ([] { return false; }, 1500);   // a load would have landed by now
+            check (p.file == before && p.slices.size() == n, "dropping our own dragged-out slice is ignored");
+        }
         e->select (5);
         waitFor ([] { return false; }, 700);
         MidiBuffer hit;

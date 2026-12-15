@@ -88,8 +88,10 @@ public:
     ~SpudEditor() override;
     void paint (juce::Graphics&) override;
     void resized() override;
-    bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
+    bool isInterestedInFileDrag (const juce::StringArray&) override { return ! draggingOut; }
     void filesDropped (const juce::StringArray& files, int, int) override;
+    void dragOut (const juce::File&, juce::Component* from);   // hands a file to the host (slice WAV, MIDI)
+    bool draggingOut = false;         // our own drag-out must never land back on us as a new file
 
     SpudProcessor& proc;
     int selected = 0;                 // slice shown in the strip
